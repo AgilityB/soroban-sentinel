@@ -30,6 +30,9 @@ pub struct JsonTTLReport {
     /// Upgrade detected against the configured historical executable baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_upgrade: Option<ContractUpgradeEvent>,
+    /// Non-fatal warnings produced during scanning.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// Optional comparison against a baseline report.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes: Option<BaselineDiff>,
@@ -113,6 +116,7 @@ impl From<&TTLReport> for JsonTTLReport {
             contract_code_hash: report.contract_code_hash.clone(),
             contract_bytecode_size: report.contract_bytecode_size,
             contract_upgrade: report.contract_upgrade.clone(),
+            warnings: report.warnings.clone(),
             changes: None,
         }
     }
@@ -193,6 +197,7 @@ mod tests {
             contract_code_hash: None,
             contract_bytecode_size: None,
             contract_upgrade: None,
+            warnings: Vec::new(),
         };
 
         let json_str = render_json(&report).expect("Should serialize cleanly to JSON");
@@ -270,6 +275,7 @@ mod tests {
             contract_code_hash: None,
             contract_bytecode_size: None,
             contract_upgrade: None,
+            warnings: Vec::new(),
         };
 
         let json_str = render_json(&report).unwrap();
@@ -299,6 +305,7 @@ mod tests {
             contract_code_hash: None,
             contract_bytecode_size: None,
             contract_upgrade: None,
+            warnings: Vec::new(),
         };
 
         let json_str = render_json(&report).unwrap();

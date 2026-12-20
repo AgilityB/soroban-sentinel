@@ -29,6 +29,7 @@ fn report(status: RiskLevel) -> TTLReport {
         contract_code_hash: None,
         contract_bytecode_size: None,
         contract_upgrade: None,
+        warnings: Vec::new(),
     }
 }
 

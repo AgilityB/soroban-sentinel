@@ -66,6 +66,56 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --all-features --verbose
 
+  docs:
+    name: Rustdoc (warnings denied)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build workspace documentation
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --workspace --no-deps --all-features
+
+  feature-matrix:
+    name: CLI feature matrix
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check CLI with no default features
+        run: cargo check -p sentinel-cli --no-default-features
+
+      - name: Check CLI with TUI
+        run: cargo check -p sentinel-cli --features tui
+
+      - name: Check CLI with Parquet
+        run: cargo check -p sentinel-cli --features parquet
+
+  cargo-deny:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run cargo-deny
+        uses: EmbarkStudios/cargo-deny-action@v2
+
   release-build:
     name: Release Build Verification
     if: github.event_name == 'push'

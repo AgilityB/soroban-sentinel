@@ -111,6 +111,7 @@ async fn schema_accepts_payloads_emitted_by_the_actual_webhook_adapter() {
         contract_code_hash: None,
         contract_bytecode_size: None,
         contract_upgrade: None,
+        warnings: Vec::new(),
     };
     let adapter = WebhookAlertNotifier::new(server.uri()).unwrap();
     for kind in [AlertKind::Slack, AlertKind::Discord] {
