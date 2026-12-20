@@ -13,10 +13,8 @@ allow = [
 confidence-threshold = 0.8
 
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+unmaintained = "workspace"
 yanked = "warn"
-notice = "warn"
 
 [bans]
 multiple-versions = "warn"
