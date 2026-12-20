@@ -59,8 +59,7 @@ impl MaintenanceWindow {
 
 fn parse_time(input: &str) -> Option<u32> {
     let (hours, minutes) = input.split_once(':')?;
-    let two_digits =
-        |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
+    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
     if !two_digits(hours) || !two_digits(minutes) {
         return None;
     }
@@ -495,8 +494,7 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                             }
                         }
                         for dispatcher in &mut dispatchers {
-                            if let Err(error) =
-                                dispatcher.observe(&alert_report, &alert_keys).await
+                            if let Err(error) = dispatcher.observe(&alert_report, &alert_keys).await
                             {
                                 eprintln!("Watch notification failed: {error}");
                             }
