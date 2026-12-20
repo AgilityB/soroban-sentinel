@@ -261,6 +261,7 @@ async fn probe(url: &Url) -> Result<TraceTimings, ProbeError> {
     let (tls_handshake_ms, ttfb, version, status) = if url.scheme() == "https" {
         let roots =
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        #[allow(deprecated)]
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
