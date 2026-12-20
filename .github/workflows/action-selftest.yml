@@ -1,14 +1,33 @@
 name: Composite Action Self-Test
 
 on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - "action.yml"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/action-selftest.yml"
   pull_request:
+    paths:
+      - "action.yml"
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/action-selftest.yml"
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   selftest:
+    if: matrix.os == 'ubuntu-latest' || github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -17,6 +36,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build Sentinel
         run: cargo build --release --locked -p sentinel-cli
       - name: Prepare checksum-verified fixture release
