@@ -90,11 +90,11 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn truncate(value: &str, width: usize) -> String {
-    let mut output: String = value.chars().take(width).collect();
-    if value.chars().count() > width {
-        output.truncate(width.saturating_sub(1));
-        output.push('~');
+    if value.chars().count() <= width {
+        return value.to_string();
     }
+    let mut output: String = value.chars().take(width.saturating_sub(1)).collect();
+    output.push('~');
     output
 }
 
@@ -680,4 +680,27 @@ pub async fn run_prune_plan(args: PrunePlanArgs) -> i32 {
         print!("{}", render_text(&output));
     }
     EXIT_OK
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_keeps_short_values() {
+        assert_eq!(truncate("persistent:OLD", 34), "persistent:OLD");
+    }
+
+    #[test]
+    fn truncate_respects_char_boundaries() {
+        let value = format!("persistent:str:{}ézz", "a".repeat(17));
+        let output = truncate(&value, 34);
+        assert_eq!(output.chars().count(), 34);
+        assert!(output.ends_with('~'));
+    }
+
+    #[test]
+    fn truncate_handles_zero_width() {
+        assert_eq!(truncate("persistent:OLD", 0), "~");
+    }
 }
