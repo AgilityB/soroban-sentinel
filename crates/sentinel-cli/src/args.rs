@@ -377,6 +377,14 @@ pub struct InitArgs {
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
 
+    /// RPC endpoint override
+    #[arg(long, value_name = "URL")]
+    pub rpc_url: Option<String>,
+
+    /// Discover persistent symbol keys from live contract WASM
+    #[arg(long)]
+    pub discover: bool,
+
     /// Contract ID to include (repeatable)
     #[arg(long = "contract", value_name = "ID")]
     pub contracts: Vec<String>,

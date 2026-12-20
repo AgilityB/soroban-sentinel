@@ -33,6 +33,7 @@ fn score_uses_documented_weights_and_status_caps() {
         contract_code_hash: None,
         contract_bytecode_size: None,
         contract_upgrade: None,
+        warnings: Vec::new(),
     };
     // 60*(50/100) + 20*(1-500/1000) + 20*(1-1/10) = 58.
     assert_eq!(health_score(&report, 100, 10, 1000), 58);

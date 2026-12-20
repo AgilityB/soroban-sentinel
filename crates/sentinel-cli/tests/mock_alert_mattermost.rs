@@ -29,6 +29,7 @@ fn sample_report(overall_status: RiskLevel, entries: Vec<StorageEntryReport>) ->
         contract_code_hash: None,
         contract_bytecode_size: None,
         contract_upgrade: None,
+        warnings: Vec::new(),
     }
 }
 

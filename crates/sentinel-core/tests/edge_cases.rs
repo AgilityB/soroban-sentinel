@@ -9,7 +9,8 @@ use stellar_xdr::curr::{
 };
 
 use sentinel_core::adapters::{
-    derive_contract_instance_key, derive_persistent_xdr_key, parse_contract_id,
+    derive_contract_instance_key, derive_persistent_symbol_key, derive_persistent_xdr_key,
+    parse_contract_id,
 };
 use sentinel_core::domain::{
     calculate_remaining_ledgers, estimate_horizon_days, estimate_remaining_days,
@@ -19,6 +20,67 @@ use sentinel_core::error::SentinelError;
 use sentinel_core::ports::mock::MockLedgerReader;
 use sentinel_core::ports::reader::RawLedgerEntry;
 use sentinel_core::usecases::{ScanContractUseCase, ScanRequest};
+
+#[test]
+fn ttl_report_default_has_no_serialized_warnings() {
+    let report = sentinel_core::TTLReport::default();
+    assert!(report.warnings.is_empty());
+    let json = serde_json::to_value(report).unwrap();
+    assert!(json.get("warnings").is_none());
+}
+
+#[tokio::test]
+async fn malformed_persistent_key_is_isolated_with_structured_warning() {
+    let contract_id = [89u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+    let instance_key = derive_contract_instance_key(&contract_id).unwrap();
+    let instance_xdr = make_instance_entry_xdr(contract_id, ContractExecutable::StellarAsset);
+    let valid_key = derive_persistent_symbol_key(&contract_id, "VALID").unwrap();
+    let valid_entry_xdr = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: ScAddress::Contract(Hash(contract_id)),
+        key: ScVal::Symbol("VALID".try_into().unwrap()),
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::U32(1),
+    })
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+
+    let reader = MockLedgerReader::new()
+        .with_latest_ledger(100, 22)
+        .with_entry(RawLedgerEntry::new(&instance_key, &instance_xdr, 1_000, 90))
+        .with_entry(RawLedgerEntry::new(&valid_key, &valid_entry_xdr, 1_000, 90));
+    let report = ScanContractUseCase::new(reader)
+        .execute(
+            ScanRequest::new(&contract_strkey)
+                .with_persistent_symbols(vec!["VALID".to_string()])
+                .with_persistent_key_exprs(vec!["not[a valid".to_string()])
+                .with_continue_on_key_error(true),
+        )
+        .await
+        .unwrap();
+
+    assert!(report
+        .entries
+        .iter()
+        .any(|entry| entry.key_identifier == "persistent:VALID"));
+    assert_eq!(report.warnings.len(), 1);
+    assert!(report.warnings[0].contains("not[a valid"));
+    let json = serde_json::to_value(&report).unwrap();
+    assert_eq!(json["warnings"].as_array().unwrap().len(), 1);
+
+    let strict = ScanContractUseCase::new(
+        MockLedgerReader::new()
+            .with_latest_ledger(100, 22)
+            .with_entry(RawLedgerEntry::new(&instance_key, &instance_xdr, 1_000, 90)),
+    )
+    .execute(
+        ScanRequest::new(&contract_strkey)
+            .with_persistent_key_exprs(vec!["not[a valid".to_string()]),
+    )
+    .await;
+    assert!(strict.is_err());
+}
 
 fn make_instance_entry_xdr(contract_id: [u8; 32], executable: ContractExecutable) -> String {
     let entry_data = LedgerEntryData::ContractData(ContractDataEntry {

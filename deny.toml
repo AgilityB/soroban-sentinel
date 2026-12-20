@@ -1,0 +1,28 @@
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.8
+
+[advisories]
+ignore = [
+    { id = "RUSTSEC-2026-0258", reason = "The old opentelemetry/tonic 0.11 stack requires h2 0.3; unbounded empty DATA frames require sustained draining, and this CLI uses OTLP only for operator-configured endpoints." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek is used by ed25519-dalek through the project signing dependency; CI uses stable Rust and does not enable the affected AVX-512 backend." },
+    { id = "RUSTSEC-2026-0435", reason = "Apache Arrow/Parquet 54 currently pins thrift 0.17.0 and no compatible fixed Apache thrift release is selected by that dependency. Sentinel's Parquet writer does not deserialize attacker-controlled Thrift payloads." },
+]
+
+[bans]
+multiple-versions = "warn"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

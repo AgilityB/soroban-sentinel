@@ -140,6 +140,7 @@ mod domain {
                 contract_code_hash: None,
                 contract_bytecode_size: None,
                 contract_upgrade: None,
+                warnings: Vec::new(),
             };
             let parameters = parameters(1.0, 1.0, 100, 100, 20, 1_000);
 
