@@ -37,6 +37,8 @@ pub enum Commands {
     TopConsumers(TopConsumersArgs),
     /// Check Soroban RPC connectivity, network identity, and protocol support
     Doctor(DoctorArgs),
+    /// Validate a contract or fleet manifest and its RPC endpoint without scanning
+    DryRun(DryRunArgs),
     /// Measure the connection and response latency of a Soroban RPC endpoint
     TraceRoute(TraceRouteArgs),
     /// Monitor a contract or fleet and notify configured incident providers
@@ -183,6 +185,34 @@ pub struct TraceRouteArgs {
 }
 
 #[derive(Args, Debug)]
+pub struct DryRunArgs {
+    /// Contract ID to validate
+    #[arg(
+        value_name = "CONTRACT_ID",
+        required_unless_present = "config",
+        conflicts_with = "config"
+    )]
+    pub contract_id: Option<String>,
+    /// Validate every contract in a sentinel.toml manifest
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Network for a single contract; a manifest sets its own
+    #[arg(long, default_value = "testnet", value_name = "NETWORK", conflicts_with = "config")]
+    pub network: String,
+    /// Persistent symbol key to validate (repeatable)
+    #[arg(long = "key", value_name = "SYMBOL", conflicts_with = "config")]
+    pub key: Vec<String>,
+    /// Base64 ScVal key to validate (repeatable)
+    #[arg(long = "key-xdr", value_name = "BASE64_XDR", conflicts_with = "config")]
+    pub key_xdr: Vec<String>,
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
+}
+
+#[derive(Args, Debug)]
 pub struct DoctorArgs {
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
@@ -217,6 +247,9 @@ pub struct EstimateGasArgs {
     pub key_expr: Vec<String>,
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
 }
 
 // Avoid Debug implementations that print provider credentials.
@@ -233,6 +266,12 @@ pub struct WatchArgs {
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
+    /// Daily maintenance window in UTC (start inclusive, end exclusive; may cross midnight)
+    #[arg(long, value_name = "HH:MM-HH:MM")]
+    pub maintenance_window: Option<String>,
+    /// Do not send Warn alerts during the maintenance window
+    #[arg(long, requires = "maintenance_window")]
+    pub suppress_warn_in_window: bool,
     #[arg(long, env = "PAGERDUTY_ROUTING_KEY", hide_env_values = true)]
     pub pagerduty_routing_key: Option<String>,
     #[arg(long, env = "OPSGENIE_API_KEY", hide_env_values = true)]
@@ -921,6 +960,10 @@ pub struct BumpArgs {
     /// Maximum total fee; required for submission.
     #[arg(long, value_name = "STROOPS")]
     pub max_fee: Option<u64>,
+
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
 
     /// Submit the signed transaction instead of dry-run only.
     #[arg(long)]
