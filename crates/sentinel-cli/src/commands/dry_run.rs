@@ -141,11 +141,12 @@ fn expected_passphrase(network: &str) -> Option<&'static str> {
 
 /// Runs the network checks and returns the exit code they call for.
 async fn check_network(target: Target, checks: &mut Vec<Check>) -> i32 {
-    let rpc = SorobanRpcClient::new_with_timeout(target.rpc_url, TIMEOUT)
-        .with_retry_policy(RetryPolicy {
+    let rpc = SorobanRpcClient::new_with_timeout(target.rpc_url, TIMEOUT).with_retry_policy(
+        RetryPolicy {
             max_retries: 1,
             ..RetryPolicy::default()
-        });
+        },
+    );
     let mut exit = EXIT_OK;
 
     let health = match rpc.get_health().await {

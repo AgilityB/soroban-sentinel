@@ -164,9 +164,8 @@ struct EndpointReport {
 
 impl EndpointReport {
     fn new(url: &Url, samples: Vec<TraceTimings>) -> Self {
-        let column = |value: fn(&TraceTimings) -> f64| {
-            Percentiles::of(samples.iter().map(value).collect())
-        };
+        let column =
+            |value: fn(&TraceTimings) -> f64| Percentiles::of(samples.iter().map(value).collect());
         let tls: Vec<f64> = samples.iter().filter_map(|s| s.tls_handshake_ms).collect();
         let summary = Summary {
             dns_lookup_ms: column(|s| s.dns_lookup_ms),

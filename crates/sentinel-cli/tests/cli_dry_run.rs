@@ -74,7 +74,13 @@ async fn single_contract_is_ready() {
     let server = mock_rpc(TESTNET).await;
     let contract = Contract([1; 32]).to_string();
     let value = report(
-        dry_run().args([contract.as_str(), "--rpc-url", &server.uri(), "--key", "COUNTER"]),
+        dry_run().args([
+            contract.as_str(),
+            "--rpc-url",
+            &server.uri(),
+            "--key",
+            "COUNTER",
+        ]),
         0,
     );
     assert_eq!(value["ready"], true);
@@ -106,7 +112,10 @@ async fn fleet_manifest_lists_every_contract() {
 async fn passphrase_mismatch_is_not_ready() {
     let server = mock_rpc("Public Global Stellar Network ; September 2015").await;
     let contract = Contract([1; 32]).to_string();
-    let value = report(dry_run().args([contract.as_str(), "--rpc-url", &server.uri()]), 10);
+    let value = report(
+        dry_run().args([contract.as_str(), "--rpc-url", &server.uri()]),
+        10,
+    );
     assert_eq!(value["ready"], false);
 }
 

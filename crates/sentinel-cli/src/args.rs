@@ -199,7 +199,12 @@ pub struct DryRunArgs {
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
     /// Network for a single contract; a manifest sets its own
-    #[arg(long, default_value = "testnet", value_name = "NETWORK", conflicts_with = "config")]
+    #[arg(
+        long,
+        default_value = "testnet",
+        value_name = "NETWORK",
+        conflicts_with = "config"
+    )]
     pub network: String,
     /// Persistent symbol key to validate (repeatable)
     #[arg(long = "key", value_name = "SYMBOL", conflicts_with = "config")]
