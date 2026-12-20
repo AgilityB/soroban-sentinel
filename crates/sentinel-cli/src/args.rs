@@ -168,6 +168,15 @@ pub struct TraceRouteArgs {
     /// Emit timing measurements as JSON
     #[arg(long)]
     pub json: bool,
+    /// Probes to run per endpoint (1-50)
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    pub samples: u32,
+    /// Second RPC endpoint to probe and compare against
+    #[arg(long, value_name = "URL")]
+    pub compare_rpc_url: Option<String>,
+    /// Output format: "text" or "json" (per-sample and percentile objects)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
     /// Disable ANSI color codes in terminal output
     #[arg(long)]
     pub no_color: bool,
