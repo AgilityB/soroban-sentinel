@@ -45,6 +45,9 @@ pub struct ScanRequest {
     /// Number of recent ledgers sampled when measuring burn velocity.
     #[serde(default = "default_sample_window")]
     pub sample_window: u32,
+    /// Continue scanning when an individual persistent key cannot be derived.
+    #[serde(default)]
+    pub continue_on_key_error: bool,
 }
 
 fn default_sample_window() -> u32 {
@@ -63,6 +66,7 @@ impl ScanRequest {
             network: None,
             ledger_seconds_override: None,
             sample_window: DEFAULT_SAMPLE_WINDOW_LEDGERS,
+            continue_on_key_error: false,
         }
     }
 
@@ -105,6 +109,12 @@ impl ScanRequest {
     /// Set the number of recent ledgers sampled to measure burn velocity.
     pub fn with_sample_window(mut self, sample_window: u32) -> Self {
         self.sample_window = sample_window;
+        self
+    }
+
+    /// Enable best-effort isolation of malformed persistent keys.
+    pub fn with_continue_on_key_error(mut self, continue_on_key_error: bool) -> Self {
+        self.continue_on_key_error = continue_on_key_error;
         self
     }
 }
@@ -221,6 +231,29 @@ pub struct TTLReport {
     /// Upgrade detected against the configured historical executable baseline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contract_upgrade: Option<ContractUpgradeEvent>,
+    /// Non-fatal scan warnings, in input key order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+impl Default for TTLReport {
+    fn default() -> Self {
+        Self {
+            contract_id: String::new(),
+            network: "testnet".to_string(),
+            latest_ledger: 0,
+            ledger_velocity_seconds: TARGET_LEDGER_CLOSE_SECONDS,
+            burn_rate: BurnRate::default(),
+            entries: Vec::new(),
+            overall_status: RiskLevel::Ok,
+            archival_recommendations: Vec::new(),
+            sac_asset_info: None,
+            contract_code_hash: None,
+            contract_bytecode_size: None,
+            contract_upgrade: None,
+            warnings: Vec::new(),
+        }
+    }
 }
 
 impl TTLReport {
@@ -446,18 +479,47 @@ impl<R: LedgerReader> ScanContractUseCase<R> {
 
         // 2. Derive persistent keys from symbols, base64 ScVal, and typed key expressions
         let mut persistent_descriptors: Vec<(String, String)> = Vec::new();
+        let mut warnings = Vec::new();
         for sym in &request.persistent_symbols {
-            let key_xdr = derive_persistent_symbol_key(&contract_id_bytes, sym)?;
-            persistent_descriptors.push((format!("persistent:{}", sym), key_xdr));
+            match derive_persistent_symbol_key(&contract_id_bytes, sym) {
+                Ok(key_xdr) => {
+                    persistent_descriptors.push((format!("persistent:{}", sym), key_xdr))
+                }
+                Err(error) if request.continue_on_key_error => {
+                    warnings.push(format!(
+                        "persistent key '{sym}' could not be derived: {error}"
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
         for xdr_key in &request.persistent_xdr_keys {
-            let key_xdr = derive_persistent_xdr_key(&contract_id_bytes, xdr_key)?;
-            persistent_descriptors.push((format!("persistent_xdr:{}", xdr_key), key_xdr));
+            match derive_persistent_xdr_key(&contract_id_bytes, xdr_key) {
+                Ok(key_xdr) => {
+                    persistent_descriptors.push((format!("persistent_xdr:{}", xdr_key), key_xdr))
+                }
+                Err(error) if request.continue_on_key_error => {
+                    warnings.push(format!(
+                        "persistent XDR key '{xdr_key}' could not be derived: {error}"
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
         for expr in &request.persistent_key_exprs {
-            let scval = parse_key_expr(expr)?;
-            let key_xdr = derive_persistent_key_from_scval(&contract_id_bytes, scval)?;
-            persistent_descriptors.push((format!("persistent:{}", expr), key_xdr));
+            match parse_key_expr(expr)
+                .and_then(|scval| derive_persistent_key_from_scval(&contract_id_bytes, scval))
+            {
+                Ok(key_xdr) => {
+                    persistent_descriptors.push((format!("persistent:{}", expr), key_xdr))
+                }
+                Err(error) if request.continue_on_key_error => {
+                    warnings.push(format!(
+                        "persistent key expression '{expr}' could not be derived: {error}"
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
         }
 
         // 3. Query initial batch: instance key + persistent keys
@@ -724,6 +786,7 @@ impl<R: LedgerReader> ScanContractUseCase<R> {
                 contract_code_hash: wasm_hash_opt.map(|hash| format_contract_code_hash(&hash)),
                 contract_bytecode_size,
                 contract_upgrade,
+                warnings,
             },
             report_keys,
         ))

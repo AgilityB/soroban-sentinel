@@ -10,8 +10,6 @@ version = "0.1.0"
 edition = "2021"
 authors = ["Soroban Sentinel Contributors"]
 license = "MIT"
-repository = "https://github.com/soroban-sentinel/soroban-sentinel"
-readme = "README.md"
 
 [workspace.dependencies]
 sentinel-core = { path = "crates/sentinel-core" }
