@@ -68,7 +68,6 @@ jobs:
 
   release-build:
     name: Release Build Verification
-    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
