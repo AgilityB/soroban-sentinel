@@ -6,6 +6,7 @@
 //! private keys are handled or used.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use sentinel_core::adapters::{
@@ -27,6 +28,7 @@ use stellar_xdr::curr::{
 
 use crate::args::RestoreArgs;
 use crate::commands::scan::{resolve_rpc_url, EXIT_INVALID_ARGS, EXIT_RPC_FAILURE};
+use crate::formatters::{JsonEntryReport, JsonTTLReport};
 
 #[derive(Debug)]
 enum RestoreCommandError {
@@ -97,7 +99,7 @@ impl FeeValue {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct RestoreOutput {
     contract_id: String,
     network: String,
@@ -113,22 +115,27 @@ struct RestoreOutput {
     stellar_commands: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct RestoreReportOutput {
+    from_report: String,
+    source_account: String,
+    signed: bool,
+    total_archived_entries: usize,
+    total_fee_stroops: u64,
+    contracts: Vec<RestoreOutput>,
+}
+
+#[derive(Debug, Clone)]
+struct ReportContractTargets {
+    contract_id: String,
+    network: Option<String>,
+    targets: Vec<RestoreTarget>,
+}
+
 /// Executes the restore command and returns the CLI exit code.
 pub async fn run_restore(args: RestoreArgs) -> i32 {
-    let format = args.format.clone();
     match run_restore_inner(args).await {
-        Ok(output) => {
-            let rendered = if format == "json" {
-                match serde_json::to_string_pretty(&output) {
-                    Ok(json) => json,
-                    Err(error) => {
-                        eprintln!("Error: failed to encode restore output: {error}");
-                        return EXIT_RPC_FAILURE;
-                    }
-                }
-            } else {
-                render_text(&output)
-            };
+        Ok(rendered) => {
             println!("{}", rendered);
             0
         }
@@ -143,32 +150,172 @@ pub async fn run_restore(args: RestoreArgs) -> i32 {
     }
 }
 
-async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCommandError> {
+async fn run_restore_inner(args: RestoreArgs) -> Result<String, RestoreCommandError> {
+    if args.submit {
+        return Err(RestoreCommandError::Invalid(
+            "--submit requires a signed transaction; `sentinel restore` only assembles unsigned restoration transactions. Sign the emitted XDR and submit it explicitly.".to_string(),
+        ));
+    }
     if args.base_fee == 0 {
         return Err(RestoreCommandError::Invalid(
             "--base-fee must be greater than 0".to_string(),
         ));
     }
 
-    let rpc_url = resolve_rpc_url(&args.network, args.rpc_url.as_deref())
-        .map_err(RestoreCommandError::Invalid)?;
+    if let Some(report_path) = &args.from_report {
+        return run_restore_from_report(&args, report_path).await;
+    }
+
+    let contract_id = args.contract_id.clone().ok_or_else(|| {
+        RestoreCommandError::Invalid(
+            "CONTRACT_ID is required unless --from-report is provided".to_string(),
+        )
+    })?;
+    let output = restore_single_contract(&args, &contract_id, &args.network, None).await?;
+    render_single_output(&args.format, &output)
+}
+
+async fn run_restore_from_report(
+    args: &RestoreArgs,
+    report_path: &Path,
+) -> Result<String, RestoreCommandError> {
+    let groups = load_archived_targets_from_report(report_path)?;
+    if groups.is_empty() {
+        let message = format!(
+            "No archived entries found in report '{}'; nothing to restore.",
+            report_path.display()
+        );
+        return render_noop_output(&args.format, report_path, &message);
+    }
+
+    let mut outputs = Vec::with_capacity(groups.len());
+    let mut total_archived = 0usize;
+    let mut total_fee = 0u64;
+    for group in groups {
+        let network = group
+            .network
+            .clone()
+            .unwrap_or_else(|| args.network.clone());
+        let output = restore_contract_targets(
+            args,
+            &group.contract_id,
+            &network,
+            group.targets,
+            Some("report"),
+        )
+        .await?;
+        total_archived += output.archived_keys.len();
+        total_fee = total_fee
+            .checked_add(output.total_fee_stroops)
+            .ok_or_else(|| {
+                RestoreCommandError::Invalid(
+                    "total fee overflow across report contracts".to_string(),
+                )
+            })?;
+        outputs.push(output);
+    }
+
+    let source_account = outputs
+        .first()
+        .map(|o| o.source_account.clone())
+        .unwrap_or_else(|| "(none)".to_string());
+    let report_output = RestoreReportOutput {
+        from_report: report_path.display().to_string(),
+        source_account,
+        signed: false,
+        total_archived_entries: total_archived,
+        total_fee_stroops: total_fee,
+        contracts: outputs,
+    };
+
+    if args.format == "json" {
+        serde_json::to_string_pretty(&report_output).map_err(|error| {
+            RestoreCommandError::Invalid(format!("failed to encode restore output: {error}"))
+        })
+    } else {
+        Ok(render_report_text(&report_output))
+    }
+}
+
+fn render_noop_output(
+    format: &str,
+    report_path: &Path,
+    message: &str,
+) -> Result<String, RestoreCommandError> {
+    if format == "json" {
+        let payload = serde_json::json!({
+            "from_report": report_path.display().to_string(),
+            "archived_entries": 0,
+            "total_fee_stroops": 0,
+            "contracts": [],
+            "message": message,
+        });
+        serde_json::to_string_pretty(&payload).map_err(|error| {
+            RestoreCommandError::Invalid(format!("failed to encode restore output: {error}"))
+        })
+    } else {
+        Ok(message.to_string())
+    }
+}
+
+fn render_single_output(
+    format: &str,
+    output: &RestoreOutput,
+) -> Result<String, RestoreCommandError> {
+    if format == "json" {
+        serde_json::to_string_pretty(output).map_err(|error| {
+            RestoreCommandError::Invalid(format!("failed to encode restore output: {error}"))
+        })
+    } else {
+        Ok(render_text(output))
+    }
+}
+
+async fn restore_single_contract(
+    args: &RestoreArgs,
+    contract_id: &str,
+    network: &str,
+    preselected_targets: Option<Vec<RestoreTarget>>,
+) -> Result<RestoreOutput, RestoreCommandError> {
+    let contract_id_bytes = parse_contract_id(contract_id)?;
+    let mut targets = match preselected_targets {
+        Some(targets) => targets,
+        None => derive_targets(args, &contract_id_bytes)?,
+    };
+    let mut seen = HashSet::with_capacity(targets.len());
+    targets.retain(|target| seen.insert(target.ledger_key_xdr.clone()));
+    restore_contract_targets(args, contract_id, network, targets, None).await
+}
+
+async fn restore_contract_targets(
+    args: &RestoreArgs,
+    contract_id: &str,
+    network: &str,
+    mut targets: Vec<RestoreTarget>,
+    source_hint: Option<&str>,
+) -> Result<RestoreOutput, RestoreCommandError> {
+    let contract_id_bytes = parse_contract_id(contract_id)?;
+    if targets.is_empty() {
+        // Preserve existing behavior: no explicit keys means restore instance.
+        targets = derive_targets(args, &contract_id_bytes)?;
+    }
+    let mut seen = HashSet::with_capacity(targets.len());
+    targets.retain(|target| seen.insert(target.ledger_key_xdr.clone()));
+
+    let rpc_url =
+        resolve_rpc_url(network, args.rpc_url.as_deref()).map_err(RestoreCommandError::Invalid)?;
     validate_rpc_url(&rpc_url)?;
 
-    let contract_id = parse_contract_id(&args.contract_id)?;
     let source_key = match args.source_account.as_deref() {
         Some(account) => AccountStrkey::from_string(account).map_err(|error| {
             RestoreCommandError::Invalid(format!("Invalid source account '{}': {}", account, error))
         })?,
-        None => AccountStrkey(contract_id),
+        None => AccountStrkey(contract_id_bytes),
     };
     let source_account = args
         .source_account
         .clone()
         .unwrap_or_else(|| source_key.to_string());
-
-    let mut targets = derive_targets(&args, &contract_id)?;
-    let mut seen = HashSet::with_capacity(targets.len());
-    targets.retain(|target| seen.insert(target.ledger_key_xdr.clone()));
 
     let client = SorobanRpcClient::new(&rpc_url);
     let latest = client.get_latest_ledger().await?;
@@ -192,9 +339,15 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
     let archived_targets: Vec<&RestoreTarget> =
         targets.iter().filter(|target| target.archived).collect();
     if archived_targets.is_empty() {
-        return Err(RestoreCommandError::Invalid(
-            "No archived keys found for the requested targets; nothing to restore".to_string(),
-        ));
+        let msg = if source_hint == Some("report") {
+            format!(
+                "No archived keys found for contract {} in report; nothing to restore",
+                contract_id
+            )
+        } else {
+            "No archived keys found for the requested targets; nothing to restore".to_string()
+        };
+        return Err(RestoreCommandError::Invalid(msg));
     }
 
     let ledger_keys = archived_targets
@@ -284,18 +437,13 @@ async fn run_restore_inner(args: RestoreArgs) -> Result<RestoreOutput, RestoreCo
     let stellar_commands = archived_targets
         .iter()
         .map(|target| {
-            stellar_restore_command(
-                &args.contract_id,
-                target,
-                &args.network,
-                args.source_account.as_deref(),
-            )
+            stellar_restore_command(contract_id, target, network, args.source_account.as_deref())
         })
         .collect();
 
     Ok(RestoreOutput {
-        contract_id: args.contract_id.clone(),
-        network: args.network.clone(),
+        contract_id: contract_id.to_string(),
+        network: network.to_string(),
         latest_ledger: latest.sequence,
         source_account,
         signed: false,
@@ -355,6 +503,136 @@ fn derive_targets(
     }
 
     Ok(targets)
+}
+
+fn load_archived_targets_from_report(
+    path: &Path,
+) -> Result<Vec<ReportContractTargets>, RestoreCommandError> {
+    let raw = std::fs::read_to_string(path).map_err(|error| {
+        RestoreCommandError::Invalid(format!(
+            "failed to read report '{}': {error}",
+            path.display()
+        ))
+    })?;
+    let value: serde_json::Value = serde_json::from_str(&raw).map_err(|error| {
+        RestoreCommandError::Invalid(format!("invalid JSON report '{}': {error}", path.display()))
+    })?;
+
+    let mut reports: Vec<JsonTTLReport> = Vec::new();
+    if let Some(contracts) = value.get("contracts").and_then(|v| v.as_array()) {
+        // Fleet/check JSON report shape.
+        for item in contracts {
+            if let Some(report_value) = item.get("report") {
+                if report_value.is_null() {
+                    continue;
+                }
+                let report: JsonTTLReport =
+                    serde_json::from_value(report_value.clone()).map_err(|error| {
+                        RestoreCommandError::Invalid(format!(
+                            "invalid embedded report in '{}': {error}",
+                            path.display()
+                        ))
+                    })?;
+                reports.push(report);
+            }
+        }
+        if reports.is_empty() && value.get("contracts").is_some() {
+            return Ok(Vec::new());
+        }
+    }
+
+    if reports.is_empty() {
+        // Single scan/check report shape.
+        if value.get("contract_id").is_some() && value.get("entries").is_some() {
+            let report: JsonTTLReport = serde_json::from_value(value).map_err(|error| {
+                RestoreCommandError::Invalid(format!(
+                    "invalid TTL report '{}': {error}",
+                    path.display()
+                ))
+            })?;
+            reports.push(report);
+        } else {
+            return Err(RestoreCommandError::Invalid(format!(
+                "unsupported report format in '{}': expected a JSON TTL report or check --format json report",
+                path.display()
+            )));
+        }
+    }
+
+    let mut grouped: Vec<ReportContractTargets> = Vec::new();
+    for report in reports {
+        let contract_id = report.contract_id.clone();
+        let contract_id_bytes = parse_contract_id(&contract_id)?;
+        let mut targets = Vec::new();
+        for entry in &report.entries {
+            if !entry.status.eq_ignore_ascii_case("archived") {
+                continue;
+            }
+            if let Some(target) = target_from_report_entry(&contract_id_bytes, entry)? {
+                targets.push(target);
+            }
+        }
+        if targets.is_empty() {
+            continue;
+        }
+        // Dedup keys per contract.
+        let mut seen = HashSet::new();
+        targets.retain(|t| seen.insert(t.ledger_key_xdr.clone()));
+        grouped.push(ReportContractTargets {
+            contract_id,
+            network: Some(report.network.clone()),
+            targets,
+        });
+    }
+
+    Ok(grouped)
+}
+
+fn target_from_report_entry(
+    contract_id: &[u8; 32],
+    entry: &JsonEntryReport,
+) -> Result<Option<RestoreTarget>, RestoreCommandError> {
+    let id = entry.identifier.as_str();
+    if id == "instance" {
+        return Ok(Some(RestoreTarget {
+            ledger_key_xdr: derive_contract_instance_key(contract_id)?,
+            kind: TargetKind::Instance,
+            archived: true,
+        }));
+    }
+    if let Some(xdr) = id.strip_prefix("persistent_xdr:") {
+        return Ok(Some(RestoreTarget {
+            ledger_key_xdr: derive_persistent_xdr_key(contract_id, xdr)?,
+            kind: TargetKind::ScVal(xdr.to_string()),
+            archived: true,
+        }));
+    }
+    if let Some(rest) = id.strip_prefix("persistent:") {
+        // Symbol identifiers are stored as persistent:<symbol>. Key expressions
+        // are stored as persistent:<expr>. Prefer symbol when valid.
+        let is_symbol = !rest.is_empty()
+            && rest.len() <= 32
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if is_symbol {
+            return Ok(Some(RestoreTarget {
+                ledger_key_xdr: derive_persistent_symbol_key(contract_id, rest)?,
+                kind: TargetKind::Symbol(rest.to_string()),
+                archived: true,
+            }));
+        }
+        // Try parsing as key expression.
+        let scval = parse_key_expr(rest)?;
+        let scval_xdr = scval
+            .to_xdr_base64(Limits::none())
+            .map_err(|error| RestoreCommandError::Invalid(error.to_string()))?;
+        return Ok(Some(RestoreTarget {
+            ledger_key_xdr: derive_persistent_key_from_scval(contract_id, scval)?,
+            kind: TargetKind::ScVal(scval_xdr),
+            archived: true,
+        }));
+    }
+    // code_wasm or unknown entry kinds are not restorable via restore footprint.
+    Ok(None)
 }
 
 fn decode_ledger_key(key_xdr: &str) -> Result<LedgerKey, RestoreCommandError> {
@@ -539,6 +817,50 @@ fn render_text(output: &RestoreOutput) -> String {
     text.push_str("Ready-to-run Stellar CLI commands (add your own signing step):\n");
     for command in &output.stellar_commands {
         text.push_str(&format!("  {}\n", command));
+    }
+    text
+}
+
+fn render_report_text(output: &RestoreReportOutput) -> String {
+    let mut text = String::new();
+    text.push_str("Batch State Restoration Plan\n");
+    text.push_str("============================\n");
+    text.push_str(&format!("Report:          {}\n", output.from_report));
+    text.push_str(&format!("Source account:  {}\n", output.source_account));
+    text.push_str(&format!(
+        "Archived entries: {}\n",
+        output.total_archived_entries
+    ));
+    text.push_str(&format!(
+        "Total fee:       {} stroops\n",
+        output.total_fee_stroops
+    ));
+    text.push_str("Signed:          false\n");
+    for (idx, contract) in output.contracts.iter().enumerate() {
+        text.push_str(&format!(
+            "\n[{}] Contract {} ({})\n",
+            idx + 1,
+            contract.contract_id,
+            contract.network
+        ));
+        text.push_str(&format!(
+            "  Archived keys: {}\n",
+            contract.archived_keys.len()
+        ));
+        text.push_str(&format!(
+            "  Resource fee:  {} stroops\n",
+            contract.resource_fee_stroops
+        ));
+        text.push_str(&format!(
+            "  Base fee:      {} stroops\n",
+            contract.base_fee_stroops
+        ));
+        text.push_str(&format!(
+            "  Total fee:     {} stroops\n",
+            contract.total_fee_stroops
+        ));
+        text.push_str("  Unsigned transaction XDR (base64):\n");
+        text.push_str(&format!("  {}\n", contract.transaction_xdr_base64));
     }
     text
 }

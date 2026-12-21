@@ -136,13 +136,14 @@ fn assert_final_envelope(json: &Value, expected_key: &str) {
     };
     assert_eq!(data.resource_fee, RESOURCE_FEE as i64);
     assert_eq!(data.resources.instructions, 12);
-    assert_eq!(data.resources.footprint.read_write.len(), 1);
-    assert_eq!(
-        data.resources.footprint.read_write[0]
-            .to_xdr_base64(Limits::none())
-            .unwrap(),
-        expected_key
-    );
+    let rw: Vec<String> = data
+        .resources
+        .footprint
+        .read_write
+        .iter()
+        .map(|k| k.to_xdr_base64(Limits::none()).unwrap())
+        .collect();
+    assert!(rw.contains(&expected_key.to_string()));
 }
 
 #[tokio::test]
@@ -290,4 +291,211 @@ fn restore_rejects_invalid_source_account_before_rpc() {
         .assert()
         .code(10)
         .stderr(predicate::str::contains("Invalid source account"));
+}
+
+fn write_report(path: &std::path::Path, value: &Value) {
+    std::fs::write(path, serde_json::to_string_pretty(value).unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn restore_from_report_restores_multiple_archived_entries() {
+    let contract_id = [55u8; 32];
+    let contract = Contract(contract_id).to_string();
+    let key_a = derive_persistent_symbol_key(&contract_id, "ADMIN").unwrap();
+    let key_b = derive_persistent_symbol_key(&contract_id, "CONFIG").unwrap();
+
+    let server = MockServer::start().await;
+    let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |request: &wiremock::Request| {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            match body["method"].as_str().unwrap() {
+                "getLatestLedger" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "sequence": LATEST_LEDGER, "protocolVersion": 22 }
+                })),
+                "getLedgerEntries" => {
+                    // both archived => return empty entries
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "latestLedger": LATEST_LEDGER, "entries": [] }
+                    }))
+                }
+                "simulateTransaction" => {
+                    let envelope_xdr = body["params"]["transaction"].as_str().unwrap();
+                    let envelope =
+                        TransactionEnvelope::from_xdr_base64(envelope_xdr, Limits::none()).unwrap();
+                    let TransactionEnvelope::Tx(envelope) = envelope else {
+                        panic!("expected v1 tx")
+                    };
+                    let TransactionExt::V1(mut data) = envelope.tx.ext else {
+                        panic!("expected soroban data")
+                    };
+                    let keys: Vec<String> = data
+                        .resources
+                        .footprint
+                        .read_write
+                        .iter()
+                        .map(|k| k.to_xdr_base64(Limits::none()).unwrap())
+                        .collect();
+                    seen_clone.lock().unwrap().push(keys);
+                    data.resources.instructions = 12;
+                    let data_xdr = data.to_xdr_base64(Limits::none()).unwrap();
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "minResourceFee": "200", "transactionData": data_xdr }
+                    }))
+                }
+                other => panic!("unexpected RPC method: {other}"),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let dir = tempfile::tempdir().unwrap();
+    let report_path = dir.path().join("report.json");
+    write_report(
+        &report_path,
+        &serde_json::json!({
+            "contract_id": contract,
+            "network": "testnet",
+            "latest_ledger": LATEST_LEDGER,
+            "ledger_velocity_seconds": 5.0,
+            "summary": { "total_entries": 2, "ok": 0, "warn": 0, "critical": 0, "archived": 2 },
+            "entries": [
+                {
+                    "identifier": "persistent:ADMIN",
+                    "entry_type": "contract_data",
+                    "durability": "persistent",
+                    "size_bytes": 1,
+                    "live_until_ledger": 900,
+                    "remaining_ledgers": -100,
+                    "estimated_remaining_seconds": -500.0,
+                    "estimated_remaining_days": -0.01,
+                    "status": "archived"
+                },
+                {
+                    "identifier": "persistent:CONFIG",
+                    "entry_type": "contract_data",
+                    "durability": "persistent",
+                    "size_bytes": 1,
+                    "live_until_ledger": 900,
+                    "remaining_ledgers": -100,
+                    "estimated_remaining_seconds": -500.0,
+                    "estimated_remaining_days": -0.01,
+                    "status": "archived"
+                }
+            ]
+        }),
+    );
+
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "restore",
+            "--from-report",
+            report_path.to_str().unwrap(),
+            "--source-account",
+            &source_account_strkey(),
+            "--rpc-url",
+            &server.uri(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json["total_archived_entries"], 2);
+    assert_eq!(json["contracts"].as_array().unwrap().len(), 1);
+    let contract_out = &json["contracts"][0];
+    let archived = contract_out["archived_keys"].as_array().unwrap();
+    assert_eq!(archived.len(), 2);
+    assert!(archived.iter().any(|v| v == &key_a));
+    assert!(archived.iter().any(|v| v == &key_b));
+    assert_eq!(contract_out["resource_fee_stroops"], RESOURCE_FEE);
+    assert_eq!(
+        contract_out["total_fee_stroops"],
+        BASE_FEE as u64 + RESOURCE_FEE
+    );
+    assert_final_envelope(contract_out, archived[0].as_str().unwrap());
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].len(), 2);
+}
+
+#[tokio::test]
+async fn restore_from_report_zero_archived_is_noop_with_no_rpc_calls() {
+    let contract_id = [77u8; 32];
+    let contract = Contract(contract_id).to_string();
+    let server = MockServer::start().await;
+    // No mocks mounted: any RPC call would fail connection/404, so the test
+    // also proves no RPC calls were made by succeeding.
+
+    let dir = tempfile::tempdir().unwrap();
+    let report_path = dir.path().join("report.json");
+    write_report(
+        &report_path,
+        &serde_json::json!({
+            "contract_id": contract,
+            "network": "testnet",
+            "latest_ledger": LATEST_LEDGER,
+            "ledger_velocity_seconds": 5.0,
+            "summary": { "total_entries": 1, "ok": 1, "warn": 0, "critical": 0, "archived": 0 },
+            "entries": [
+                {
+                    "identifier": "persistent:ADMIN",
+                    "entry_type": "contract_data",
+                    "durability": "persistent",
+                    "size_bytes": 1,
+                    "live_until_ledger": 5000,
+                    "remaining_ledgers": 4000,
+                    "estimated_remaining_seconds": 20000.0,
+                    "estimated_remaining_days": 0.23,
+                    "status": "ok"
+                }
+            ]
+        }),
+    );
+
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "restore",
+            "--from-report",
+            report_path.to_str().unwrap(),
+            "--rpc-url",
+            &server.uri(),
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let json: Value = serde_json::from_slice(&output).unwrap();
+    assert_eq!(json["archived_entries"], 0);
+    assert_eq!(json["contracts"].as_array().unwrap().len(), 0);
+    let msg = json["message"].as_str().unwrap();
+    assert!(msg.contains("No archived entries"));
+
+    // Ensure no requests were received.
+    let requests = server.received_requests().await.unwrap_or_default();
+    assert!(
+        requests.is_empty(),
+        "expected no RPC calls, got {}",
+        requests.len()
+    );
 }

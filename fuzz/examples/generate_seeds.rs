@@ -76,4 +76,23 @@ fn main() {
     })
     .to_string();
     write_seed("get_ledger_entries_response", "valid_response", &entries);
+
+    // key_expr_parse seeds: mix of valid and malformed UTF-8 inputs.
+    let key_expr_seeds = [
+        ("symbol", "sym:Balance"),
+        ("address_account", "addr:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"),
+        ("address_contract", "addr:CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC"),
+        ("tuple_vec", "vec[sym:Balance, addr:GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF]"),
+        ("nested_vec", "vec[sym:Data, vec[u32:1, u32:2, bool:true]]"),
+        ("integers", "vec[u32:42, i32:-7, u64:9999999999, i64:-5, u128:340282366920938463463374607431768211455]"),
+        ("bytes_and_str", "vec[bytes:0xdeadbeef, str:Hello_World]"),
+        ("malformed_missing_colon", "symBalance"),
+        ("malformed_unbalanced", "vec[sym:Balance, u32:1"),
+        ("malformed_overflow", "u32:4294967296"),
+        ("malformed_bad_addr", "addr:G_INVALID_ACCOUNT"),
+        ("empty", ""),
+    ];
+    for (name, value) in key_expr_seeds {
+        write_seed("key_expr_parse", name, value);
+    }
 }
