@@ -20,7 +20,7 @@ struct DoctorCheck {
 
 impl DoctorCheck {
     fn passed(&self) -> bool {
-        self.status == "pass"
+        self.status == "pass" || self.status == "warn"
     }
 }
 
@@ -63,7 +63,12 @@ pub async fn run_doctor(args: DoctorArgs) -> i32 {
                 max_retries: 1,
                 ..RetryPolicy::default()
             });
-        let ((health, health_ms), (ledger, ledger_ms), (network, network_ms)) = tokio::join!(
+        let (
+            (health, health_ms),
+            (ledger, ledger_ms),
+            (network, network_ms),
+            (version, version_ms),
+        ) = tokio::join!(
             async {
                 let started = Instant::now();
                 let result = rpc.get_health().await;
@@ -77,6 +82,11 @@ pub async fn run_doctor(args: DoctorArgs) -> i32 {
             async {
                 let started = Instant::now();
                 let result = rpc.get_network().await;
+                (result, started.elapsed().as_millis() as u64)
+            },
+            async {
+                let started = Instant::now();
+                let result = rpc.get_version_info().await;
                 (result, started.elapsed().as_millis() as u64)
             }
         );
@@ -193,6 +203,38 @@ pub async fn run_doctor(args: DoctorArgs) -> i32 {
                 },
             )),
         }
+        match version {
+            Ok(Some(info)) => {
+                let ok = info.protocol_version >= MIN_SOROBAN_PROTOCOL;
+                let captive = info.captive_core_version.as_deref().unwrap_or("n/a");
+                checks.push(check(
+                    "RPC version",
+                    ok,
+                    version_ms,
+                    format!(
+                        "v{} (protocol {}, captive-core {})",
+                        info.version, info.protocol_version, captive
+                    ),
+                    || {
+                        format!(
+                            "Point --rpc-url/SOROBAN_RPC_URL at a Soroban RPC node running protocol \
+                             {MIN_SOROBAN_PROTOCOL} or newer."
+                        )
+                    },
+                ));
+            }
+            Ok(None) | Err(_) => checks.push(DoctorCheck {
+                name: "RPC version",
+                status: "warn",
+                latency_ms: version_ms,
+                detail: "getVersionInfo unavailable (advisory: cannot verify RPC software version)"
+                    .into(),
+                remediation: Some(
+                    "Upgrade the target Soroban RPC node to a version that exposes getVersionInfo."
+                        .into(),
+                ),
+            }),
+        }
     } else {
         checks.push(check(
             "RPC configuration",
@@ -230,12 +272,17 @@ fn print_text_report(report: &DoctorReport, no_color_arg: bool, fix_suggestions:
     }
     table.set_header(["Check", "Result", "Details"]);
     for check in &report.checks {
-        let mut status = Cell::new(if check.passed() { "PASS" } else { "FAIL" });
+        let label = match check.status {
+            "pass" => "PASS",
+            "warn" => "WARN",
+            _ => "FAIL",
+        };
+        let mut status = Cell::new(label);
         if !no_color && io::stdout().is_terminal() {
-            status = status.fg(if check.passed() {
-                Color::Green
-            } else {
-                Color::Red
+            status = status.fg(match check.status {
+                "pass" => Color::Green,
+                "warn" => Color::Yellow,
+                _ => Color::Red,
             });
         }
         table.add_row(vec![

@@ -277,17 +277,20 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         }
     };
     let plan = if let Some(path) = &args.config {
-        crate::config::load_manifest(path, args.scan.rpc_url.as_deref()).map(|fleet| {
-            (
-                sentinel_core::usecases::ScanContractUseCase::new(
-                    sentinel_core::adapters::SorobanRpcClient::new(fleet.rpc_url),
-                ),
+        crate::config::load_manifest(path, args.scan.rpc_url.as_deref()).and_then(|fleet| {
+            let reader = crate::commands::scan::build_rate_limited_reader(
+                sentinel_core::adapters::SorobanRpcClient::new(fleet.rpc_url),
+                args.scan.rate_limit_rps.or(fleet.rate_limit_rps),
+                args.scan.rate_limit_burst.or(fleet.rate_limit_burst),
+            )?;
+            Ok((
+                sentinel_core::usecases::ScanContractUseCase::new(reader),
                 fleet
                     .contracts
                     .into_iter()
                     .map(|contract| contract.request)
                     .collect::<Vec<_>>(),
-            )
+            ))
         })
     } else {
         let contract_id = args.contract_id.clone().unwrap_or_default();

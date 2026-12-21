@@ -412,3 +412,21 @@ async fn output_writes_report_to_disk() {
     );
     assert_eq!(code, 10);
 }
+
+#[tokio::test]
+async fn health_matrix_histogram_emits_buckets_in_json_and_text() {
+    let (server, _fleet_manifest) = fleet().await;
+    let manifest = healthy_manifest(&server, "Healthy");
+    let (code, stdout) = run_health(
+        manifest.path(),
+        strings(&["--format", "json", "--histogram"]),
+    );
+    assert_eq!(code, 0);
+    let report: Value = serde_json::from_str(&stdout).unwrap();
+    let buckets = report["expiration_histogram"].as_array().unwrap();
+    assert_eq!(buckets.len(), 5);
+
+    let (code, text) = run_health(manifest.path(), strings(&["--histogram"]));
+    assert_eq!(code, 0);
+    assert!(text.contains("Expiration histogram:"), "{text}");
+}

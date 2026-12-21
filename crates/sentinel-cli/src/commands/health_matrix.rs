@@ -5,13 +5,16 @@
 //! invalid manifest/baseline/output, and 11 for an RPC failure, which takes
 //! precedence over a regression.
 use std::collections::HashMap;
+use std::num::{NonZeroU32, NonZeroU64};
 
 use serde::{Deserialize, Serialize};
 
 use crate::args::HealthMatrixArgs;
 use crate::config::load_manifest;
 use sentinel_core::adapters::SorobanRpcClient;
-use sentinel_core::domain::RiskLevel;
+use sentinel_core::domain::durability_migration::RentRates;
+use sentinel_core::domain::histogram::{ExpirationHistogram, HistogramBucket};
+use sentinel_core::domain::{RiskLevel, StorageEntry};
 use sentinel_core::usecases::{ScanContractUseCase, TTLReport};
 
 /// TTL contributes 60 points, maximum entry-size headroom 20, and persistent
@@ -100,6 +103,8 @@ struct HealthReport {
     fleet_score: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     baseline: Option<BaselineSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expiration_histogram: Option<Vec<HistogramBucket>>,
 }
 
 // BaselineSummary is output-only; accept and ignore it when a report that
@@ -194,30 +199,44 @@ fn delta_cell(row: &ContractRow, summary: &BaselineSummary) -> String {
 }
 
 fn summary_lines(report: &HealthReport) -> Vec<String> {
-    let Some(summary) = &report.baseline else {
-        return Vec::new();
-    };
-    let fmt = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(na);
-    let signed = summary
-        .fleet_delta
-        .map(|v| format!("{v:+.2}"))
-        .unwrap_or_else(na);
-    let list = |items: &[String]| {
-        if items.is_empty() {
-            "none".to_string()
-        } else {
-            items.join(", ")
-        }
-    };
-    vec![
-        format!(
+    let mut lines = Vec::new();
+    if let Some(summary) = &report.baseline {
+        let fmt = |value: Option<f64>| value.map(|v| format!("{v:.2}")).unwrap_or_else(na);
+        let signed = summary
+            .fleet_delta
+            .map(|v| format!("{v:+.2}"))
+            .unwrap_or_else(na);
+        let list = |items: &[String]| {
+            if items.is_empty() {
+                "none".to_string()
+            } else {
+                items.join(", ")
+            }
+        };
+        lines.push(format!(
             "Fleet score: {} (baseline {}, delta {signed})",
             fmt(report.fleet_score),
             fmt(summary.fleet_score)
-        ),
-        format!("New contracts: {}", list(&summary.new_contracts)),
-        format!("Removed contracts: {}", list(&summary.removed_contracts)),
-    ]
+        ));
+        lines.push(format!("New contracts: {}", list(&summary.new_contracts)));
+        lines.push(format!(
+            "Removed contracts: {}",
+            list(&summary.removed_contracts)
+        ));
+    }
+    if let Some(buckets) = &report.expiration_histogram {
+        lines.push("Expiration histogram:".to_string());
+        for bucket in buckets {
+            let bar = "#".repeat(bucket.count.min(40));
+            lines.push(format!(
+                "  {:<10} {:>4} ({} bytes) {bar}",
+                format!("{:?}", bucket.bucket),
+                bucket.count,
+                bucket.total_bytes
+            ));
+        }
+    }
+    lines
 }
 
 fn render_text(report: &HealthReport) -> String {
@@ -367,6 +386,9 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     };
     let scan = ScanContractUseCase::new(SorobanRpcClient::new(fleet.rpc_url));
     let mut rows: Vec<ContractRow> = Vec::new();
+    let mut histogram_entries: Vec<StorageEntry> = Vec::new();
+    let mut histogram_latest_ledger: u32 = 0;
+    let mut histogram_velocity: f64 = 5.0;
     let mut exit = 0;
     for contract in fleet.contracts {
         let contract_id = contract.request.contract_id_strkey.clone();
@@ -414,6 +436,24 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
                     }
                     _ => "n/a".into(),
                 };
+                if args.histogram {
+                    histogram_latest_ledger = histogram_latest_ledger.max(report.latest_ledger);
+                    if report.ledger_velocity_seconds.is_finite()
+                        && report.ledger_velocity_seconds > 0.0
+                    {
+                        histogram_velocity = report.ledger_velocity_seconds;
+                    }
+                    for entry in &report.entries {
+                        histogram_entries.push(StorageEntry::new(
+                            entry.key_identifier.clone(),
+                            entry.entry_type,
+                            entry.durability,
+                            entry.byte_size,
+                            entry.live_until_ledger,
+                            report.latest_ledger,
+                        ));
+                    }
+                }
                 rows.push(ContractRow {
                     contract: label,
                     contract_id,
@@ -458,10 +498,30 @@ pub async fn run_health_matrix(args: HealthMatrixArgs) -> i32 {
     if let Some(minimum) = args.min_score {
         rows.retain(|row| row.health_score.is_none_or(|score| score < minimum));
     }
+    let expiration_histogram = if args.histogram {
+        let rates = RentRates {
+            fee_per_rent_kib_stroops: 0,
+            persistent_denominator: NonZeroU64::new(1).expect("non-zero"),
+            temporary_denominator: NonZeroU64::new(1).expect("non-zero"),
+            ledgers_per_year: NonZeroU32::new(6_307_200).expect("non-zero"),
+            code_rent_discount: NonZeroU32::new(1).expect("non-zero"),
+        };
+        ExpirationHistogram::aggregate(
+            &histogram_entries,
+            histogram_latest_ledger,
+            histogram_velocity,
+            &rates,
+        )
+        .ok()
+        .map(|h| h.buckets)
+    } else {
+        None
+    };
     let report = HealthReport {
         contracts: rows,
         fleet_score: fleet,
         baseline: summary,
+        expiration_histogram,
     };
     let rendered = match args.format.as_str() {
         "json" => serde_json::to_string_pretty(&report)

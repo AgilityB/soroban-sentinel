@@ -8,6 +8,9 @@ use sentinel_core::adapters::{
     derive_persistent_symbol_key, derive_persistent_xdr_key, parse_contract_id,
 };
 use sentinel_core::domain::DEFAULT_WARNING_LEDGERS;
+use sentinel_core::ports::rate_limit::{
+    RateLimiterConfig, DEFAULT_RATE_LIMIT_BURST_SIZE, DEFAULT_RATE_LIMIT_RPS,
+};
 use sentinel_core::usecases::ScanRequest;
 use serde::Deserialize;
 
@@ -32,6 +35,8 @@ struct Defaults {
     #[serde(alias = "threshold")]
     warning_threshold: Option<u32>,
     critical_threshold: Option<u32>,
+    rate_limit_rps: Option<f64>,
+    rate_limit_burst: Option<u32>,
 }
 
 #[derive(Deserialize)]
@@ -51,6 +56,8 @@ struct Contract {
 pub struct ManifestScan {
     pub rpc_url: String,
     pub contracts: Vec<ContractScan>,
+    pub rate_limit_rps: Option<f64>,
+    pub rate_limit_burst: Option<u32>,
 }
 
 pub struct ContractScan {
@@ -101,6 +108,15 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
         .unwrap_or(DEFAULT_WARNING_LEDGERS);
     resolve_threshold_config(warning, defaults.critical_threshold)
         .map_err(|error| format!("defaults: {error}"))?;
+    if defaults.rate_limit_rps.is_some() || defaults.rate_limit_burst.is_some() {
+        RateLimiterConfig::new(
+            defaults.rate_limit_rps.unwrap_or(DEFAULT_RATE_LIMIT_RPS),
+            defaults
+                .rate_limit_burst
+                .unwrap_or(DEFAULT_RATE_LIMIT_BURST_SIZE),
+        )
+        .map_err(|error| format!("defaults: {error}"))?;
+    }
 
     let contracts = raw
         .contracts
@@ -141,7 +157,12 @@ fn parse_manifest(bytes: &[u8], rpc_env: Option<&str>) -> Result<ManifestScan, S
         })
         .collect::<Result<_, _>>()?;
 
-    Ok(ManifestScan { rpc_url, contracts })
+    Ok(ManifestScan {
+        rpc_url,
+        contracts,
+        rate_limit_rps: defaults.rate_limit_rps,
+        rate_limit_burst: defaults.rate_limit_burst,
+    })
 }
 
 #[cfg(test)]
