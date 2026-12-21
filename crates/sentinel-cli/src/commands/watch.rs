@@ -456,7 +456,8 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                     Ok((report, keys)) => {
                         succeeded = true;
                         if summary_only {
-                            let transitions = detect_transitions(&report, &keys, &mut previous_levels);
+                            let transitions =
+                                detect_transitions(&report, &keys, &mut previous_levels);
                             emit_summary(&report, &transitions, &format);
                         } else if args.config.is_some() && format == "json" {
                             summary.push(serde_json::json!(report));
@@ -564,8 +565,9 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                                 serde_json::json!({"contract_id": id, "error": error.to_string()})
                             );
                         } else {
-                            summary
-                                .push(serde_json::json!({"contract_id":id,"error":error.to_string()}));
+                            summary.push(
+                                serde_json::json!({"contract_id":id,"error":error.to_string()}),
+                            );
                         }
                     }
                 }
@@ -618,11 +620,7 @@ fn detect_transitions(
 }
 
 /// Prints compact one-line output for `--summary-only` or global `--quiet`.
-fn emit_summary(
-    report: &TTLReport,
-    transitions: &[(String, RiskLevel, RiskLevel)],
-    format: &str,
-) {
+fn emit_summary(report: &TTLReport, transitions: &[(String, RiskLevel, RiskLevel)], format: &str) {
     let mut counts = [0usize; 4];
     for entry in &report.entries {
         let index = match entry.status {
