@@ -233,3 +233,35 @@ async fn monitoring_rpc_errors_are_unknown_without_leaking_response_details() {
         .code(3)
         .stdout("SENTINEL UNKNOWN - contract scan failed\n");
 }
+
+#[tokio::test]
+async fn check_histogram_and_rate_limit_work_with_manifest() {
+    let server = mock_fleet().await;
+    let manifest = ManifestFile::new(format!(
+        "[defaults]\nrpc_url = '{}'\nrate_limit_rps = 50.0\nrate_limit_burst = 5\n[[contracts]]\nid = '{}'\n[[contracts]]\nid = '{}'\n",
+        server.uri(),
+        stellar_strkey::Contract([1; 32]),
+        stellar_strkey::Contract([2; 32]),
+    ));
+
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["check", "--config"])
+        .arg(&manifest.0)
+        .args(["--format", "json", "--histogram"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let buckets = json["expiration_histogram"].as_array().unwrap();
+    assert_eq!(buckets.len(), 5);
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["check", "--config"])
+        .arg(&manifest.0)
+        .args(["--histogram", "--rate-limit-rps", "0"])
+        .assert()
+        .code(10);
+}

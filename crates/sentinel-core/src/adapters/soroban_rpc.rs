@@ -339,6 +339,20 @@ struct SimulateTransactionResult {
     transaction_data: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RpcVersionInfo {
+    pub version: String,
+    #[serde(default)]
+    pub commit_hash: Option<String>,
+    #[serde(default)]
+    pub build_time_stamp: Option<String>,
+    #[serde(default)]
+    pub captive_core_version: Option<String>,
+    #[serde(alias = "protocol_version")]
+    pub protocol_version: u32,
+}
+
 /// JSON-RPC 2.0 client for interacting with Soroban RPC nodes.
 #[derive(Clone)]
 pub struct SorobanRpcClient {
@@ -524,6 +538,19 @@ impl SorobanRpcClient {
     pub async fn get_network(&self) -> SentinelResult<crate::ports::reader::RpcNetwork> {
         self.send_rpc_request("getNetwork", serde_json::json!({}))
             .await
+    }
+
+    /// Queries `getVersionInfo` on the target Soroban RPC node.
+    /// Returns `Ok(None)` when the node reports JSON-RPC `-32601` (`Method not found`).
+    pub async fn get_version_info(&self) -> SentinelResult<Option<RpcVersionInfo>> {
+        match self
+            .send_rpc_request::<_, RpcVersionInfo>("getVersionInfo", serde_json::json!({}))
+            .await
+        {
+            Ok(info) => Ok(Some(info)),
+            Err(SentinelError::RpcResponseError { code: -32601, .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Fetch one Soroban inclusion fee percentile (for example `p99`), in stroops.
@@ -1600,5 +1627,54 @@ mod tests {
         let client = SorobanRpcClient::new(mock_server.uri());
         let velocity = client.get_ledger_close_velocity(5400000).await.unwrap();
         assert_eq!(velocity, None);
+    }
+
+    #[tokio::test]
+    async fn test_wiremock_get_version_info_success() {
+        let mock_server = MockServer::start().await;
+        let response_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "version": "22.1.0",
+                "commitHash": "abc123",
+                "buildTimeStamp": "2026-01-01T00:00:00Z",
+                "captiveCoreVersion": "22.0.1",
+                "protocolVersion": 22
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .mount(&mock_server)
+            .await;
+
+        let client = SorobanRpcClient::new(mock_server.uri());
+        let info = client.get_version_info().await.unwrap().unwrap();
+        assert_eq!(info.version, "22.1.0");
+        assert_eq!(info.captive_core_version.as_deref(), Some("22.0.1"));
+        assert_eq!(info.protocol_version, 22);
+    }
+
+    #[tokio::test]
+    async fn test_wiremock_get_version_info_method_not_found() {
+        let mock_server = MockServer::start().await;
+        let response_body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {
+                "code": -32601,
+                "message": "Method not found"
+            }
+        });
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(response_body))
+            .mount(&mock_server)
+            .await;
+
+        let client = SorobanRpcClient::new(mock_server.uri());
+        let info = client.get_version_info().await.unwrap();
+        assert_eq!(info, None);
     }
 }

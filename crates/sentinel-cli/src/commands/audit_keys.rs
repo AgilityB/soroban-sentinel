@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use sentinel_core::adapters::{parse_contract_id, parse_key_expr, SorobanRpcClient};
+use sentinel_core::domain::key_pattern::{parse_key_pattern, KeyPattern, KeyPatternToken};
 use sentinel_core::domain::{
     analyze_storage_entry, AuditEntry, StorageAuditReport, MAX_SOROBAN_ENTRY_BYTES,
 };
@@ -73,7 +74,49 @@ fn render_text(report: &StorageAuditReport) -> String {
     out
 }
 
+fn parse_patterns(raw_patterns: &[String]) -> Result<Vec<KeyPattern>, String> {
+    raw_patterns
+        .iter()
+        .map(|raw| {
+            parse_key_pattern(raw)
+                .map_err(|(pos, msg)| format!("invalid key pattern '{raw}' at offset {pos}: {msg}"))
+        })
+        .collect()
+}
+
+fn token_matches(identifier: &str, token: &KeyPatternToken) -> bool {
+    match token {
+        KeyPatternToken::Literal(lit) => identifier == lit,
+        KeyPatternToken::SymbolPrefix(prefix) => {
+            identifier.starts_with(prefix) || identifier.contains(&format!(":{prefix}"))
+        }
+        KeyPatternToken::AddressWildcard => true,
+        KeyPatternToken::Composite(tokens) => tokens.iter().all(|t| token_matches(identifier, t)),
+    }
+}
+
+fn pattern_matches(identifier: &str, pattern: &KeyPattern) -> bool {
+    match pattern {
+        KeyPattern::Single(token) => token_matches(identifier, token),
+        KeyPattern::Composite(tokens) => tokens.iter().all(|t| token_matches(identifier, t)),
+    }
+}
+
 pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
+    let include_patterns = match parse_patterns(&args.include_pattern) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let exclude_patterns = match parse_patterns(&args.exclude_pattern) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
     if let Some(timeout) = args.rpc_timeout {
         if !(1..=120).contains(&timeout) {
             eprintln!("Error: --rpc-timeout must be between 1 and 120 seconds");
@@ -220,6 +263,21 @@ pub async fn run_audit_keys(args: AuditKeysArgs) -> i32 {
                 return EXIT_INVALID_ARGS;
             }
         }
+    }
+
+    if !include_patterns.is_empty() {
+        entries.retain(|e| {
+            include_patterns
+                .iter()
+                .any(|p| pattern_matches(&e.identifier, p))
+        });
+    }
+    if !exclude_patterns.is_empty() {
+        entries.retain(|e| {
+            !exclude_patterns
+                .iter()
+                .any(|p| pattern_matches(&e.identifier, p))
+        });
     }
 
     let persistent_entries = entries

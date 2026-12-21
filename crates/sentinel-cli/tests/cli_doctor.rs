@@ -94,6 +94,12 @@ async fn doctor_json_reports_structured_healthy_checks() {
         22,
     )
     .await;
+    respond(
+        &server,
+        "getVersionInfo",
+        json!({"version":"22.1.0","captiveCoreVersion":"22.0.1","protocolVersion":22}),
+    )
+    .await;
     let output = cargo_bin_cmd!("sentinel")
         .args(["doctor", "--rpc-url", &server.uri(), "--format", "json"])
         .assert()
@@ -104,7 +110,7 @@ async fn doctor_json_reports_structured_healthy_checks() {
     let json: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(json["healthy"], true);
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 5);
+    assert_eq!(checks.len(), 6);
     for check in checks {
         assert_eq!(check["status"], "pass");
         assert!(check["name"].is_string());
@@ -142,7 +148,7 @@ async fn doctor_json_reports_degraded_checks_with_remediation() {
     let json: Value = serde_json::from_slice(&output).unwrap();
     assert_eq!(json["healthy"], false);
     let checks = json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 5);
+    assert_eq!(checks.len(), 6);
     let rpc_health = checks
         .iter()
         .find(|check| check["name"] == "RPC health")
@@ -209,4 +215,55 @@ fn doctor_bad_rpc_url_exits_one() {
         .assert()
         .code(1)
         .stdout(predicate::str::contains("RPC configuration"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn doctor_reports_rpc_version_info_and_method_not_found_warning() {
+    let server = MockServer::start().await;
+    mount_doctor_endpoint(
+        &server,
+        json!({"status":"healthy","latestLedger":42}),
+        "Test SDF Network ; September 2015",
+        22,
+    )
+    .await;
+    respond(
+        &server,
+        "getVersionInfo",
+        json!({"version":"22.1.0","captiveCoreVersion":"22.0.1","protocolVersion":22}),
+    )
+    .await;
+    cargo_bin_cmd!("sentinel")
+        .args(["doctor", "--rpc-url", &server.uri()])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("v22.1.0"))
+        .stdout(predicate::str::contains("22.0.1"));
+
+    let legacy = MockServer::start().await;
+    mount_doctor_endpoint(
+        &legacy,
+        json!({"status":"healthy","latestLedger":42}),
+        "Test SDF Network ; September 2015",
+        22,
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(body_json(
+            json!({"jsonrpc":"2.0","id":1,"method":"getVersionInfo","params":{}}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "jsonrpc":"2.0",
+            "id":1,
+            "error":{"code":-32601,"message":"Method not found"}
+        })))
+        .expect(1)
+        .mount(&legacy)
+        .await;
+    cargo_bin_cmd!("sentinel")
+        .args(["doctor", "--rpc-url", &legacy.uri()])
+        .assert()
+        .code(0)
+        .stdout(predicate::str::contains("WARN"))
+        .stdout(predicate::str::contains("getVersionInfo unavailable"));
 }
