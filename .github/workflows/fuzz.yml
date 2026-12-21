@@ -61,7 +61,8 @@ jobs:
             derive_persistent_xdr_key \
             compute_byte_size \
             get_ledger_entries_response \
-            get_latest_ledger_response; do
+            get_latest_ledger_response \
+            key_expr_parse; do
             echo "::group::cargo +nightly fuzz run ${target}"
             cargo +nightly fuzz run "${target}" -- \
               -max_total_time="$FUZZ_TIME" -max_len=10485760 -rss_limit_mb=2048 || {
