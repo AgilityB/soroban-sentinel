@@ -17,6 +17,10 @@ pub struct Cli {
     #[arg(long = "otlp-endpoint", global = true, value_name = "URL")]
     pub otlp_endpoint: Option<String>,
 
+    /// Suppress verbose output (currently honored by `watch`)
+    #[arg(long, global = true)]
+    pub quiet: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -332,6 +336,12 @@ pub struct WatchArgs {
         value_name = "WEBHOOK_URL"
     )]
     pub alert_teams: Option<String>,
+    /// Emit only state transitions and compact one-line heartbeat summaries
+    #[arg(long = "summary-only")]
+    pub summary_only: bool,
+    /// Set from the global --quiet flag; behaves like --summary-only
+    #[arg(skip)]
+    pub quiet: bool,
 }
 
 impl std::fmt::Debug for WatchArgs {

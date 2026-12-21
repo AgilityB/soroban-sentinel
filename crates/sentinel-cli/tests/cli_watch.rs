@@ -323,6 +323,169 @@ async fn maintenance_window_suppresses_only_warn_alerts_while_active() {
     }
 }
 
+/// Mock RPC whose contract instance TTL is `first_ttl` on the first poll and
+/// `later_ttl` on every later poll.
+async fn mock_watch_sequence(
+    contract_bytes: [u8; 32],
+    first_ttl: u32,
+    later_ttl: u32,
+) -> MockServer {
+    let server = MockServer::start().await;
+    let first = instance_entry(contract_bytes, first_ttl);
+    let later = instance_entry(contract_bytes, later_ttl);
+    let polls = std::sync::Arc::new(AtomicUsize::new(0));
+    let polls_for_ledger = std::sync::Arc::clone(&polls);
+    Mock::given(method("POST"))
+        .respond_with(move |req: &wiremock::Request| {
+            let call: Value = serde_json::from_slice(&req.body).unwrap();
+            let polls_entry = std::sync::Arc::clone(&polls);
+            let mut response = match call["method"].as_str().unwrap() {
+                "getLatestLedger" => {
+                    polls_for_ledger.fetch_add(1, Ordering::SeqCst);
+                    json!({"result": {"sequence": 1000, "protocolVersion": 22}})
+                }
+                "getLedgers" => json!({"result": {"ledgers": []}}),
+                "getLedgerEntries" => {
+                    let entry = if polls_entry.load(Ordering::SeqCst) <= 1 {
+                        &first
+                    } else {
+                        &later
+                    };
+                    assert_eq!(&call["params"]["keys"][0], &entry["key"]);
+                    json!({"result": {"latestLedger": 1000, "entries": [entry]}})
+                }
+                method => panic!("Unexpected method {method}"),
+            };
+            response["jsonrpc"] = json!("2.0");
+            response["id"] = call["id"].clone();
+            ResponseTemplate::new(200).set_body_json(response)
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn summary_only_reports_transitions_and_suppresses_tables() {
+    let bytes = [9u8; 32];
+    let contract = Contract(bytes).to_string();
+    let server = mock_watch_sequence(bytes, 200_000, 51_000).await;
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "watch",
+            &contract,
+            "--rpc-url",
+            &server.uri(),
+            "--interval",
+            "1",
+            "--max-iterations",
+            "2",
+            "--summary-only",
+            "--format",
+            "text",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "unexpected output:\n{text}");
+    assert!(
+        lines[0].starts_with("SUMMARY ") && lines[0].contains("status=OK"),
+        "{text}"
+    );
+    assert!(
+        lines[1].starts_with("TRANSITION ")
+            && lines[1].contains(&contract)
+            && lines[1].contains("OK -> WARN"),
+        "{text}"
+    );
+    assert!(
+        lines[2].starts_with("SUMMARY ") && lines[2].contains("status=WARN"),
+        "{text}"
+    );
+    assert!(!text.contains("+--") && !text.contains("---"), "{text}");
+}
+
+#[tokio::test]
+async fn summary_only_json_emits_compact_lines_with_transitions() {
+    let bytes = [10u8; 32];
+    let contract = Contract(bytes).to_string();
+    let server = mock_watch_sequence(bytes, 200_000, 51_000).await;
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "watch",
+            &contract,
+            "--rpc-url",
+            &server.uri(),
+            "--interval",
+            "1",
+            "--max-iterations",
+            "2",
+            "--summary-only",
+            "--format",
+            "json",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected output:\n{text}");
+    let first: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(first["overall_status"], "OK");
+    assert_eq!(first["ok"], 1);
+    assert_eq!(first["transitions"].as_array().unwrap().len(), 0);
+    let second: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(second["overall_status"], "WARN");
+    assert_eq!(second["warn"], 1);
+    let transitions = second["transitions"].as_array().unwrap();
+    assert_eq!(transitions.len(), 1);
+    assert_eq!(transitions[0]["from"], "OK");
+    assert_eq!(transitions[0]["to"], "WARN");
+}
+
+#[tokio::test]
+async fn global_quiet_suppresses_unchanged_watch_tables() {
+    let bytes = [11u8; 32];
+    let contract = Contract(bytes).to_string();
+    let server = mock_watch_sequence(bytes, 200_000, 200_000).await;
+    let output = Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "--quiet",
+            "watch",
+            &contract,
+            "--rpc-url",
+            &server.uri(),
+            "--interval",
+            "1",
+            "--max-iterations",
+            "2",
+            "--format",
+            "text",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "unexpected output:\n{text}");
+    for line in &lines {
+        assert!(line.starts_with("SUMMARY "), "{text}");
+    }
+    assert!(!text.contains("TRANSITION"), "{text}");
+    assert!(!text.contains("+--") && !text.contains("---"), "{text}");
+}
+
 #[test]
 fn maintenance_window_rejects_malformed_ranges() {
     Command::cargo_bin("sentinel")

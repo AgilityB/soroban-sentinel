@@ -410,6 +410,8 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
     let mut webhook_seen = telegram_reported.clone();
     let mut mattermost_seen = telegram_reported.clone();
 
+    let summary_only = args.summary_only || args.quiet;
+    let mut previous_levels: HashMap<String, RiskLevel> = HashMap::new();
     let mut iterations = 0;
     let mut failures = 0;
     loop {
@@ -453,7 +455,10 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 match result {
                     Ok((report, keys)) => {
                         succeeded = true;
-                        if args.config.is_some() && format == "json" {
+                        if summary_only {
+                            let transitions = detect_transitions(&report, &keys, &mut previous_levels);
+                            emit_summary(&report, &transitions, &format);
+                        } else if args.config.is_some() && format == "json" {
                             summary.push(serde_json::json!(report));
                         } else {
                             let output = if format == "json" {
@@ -553,8 +558,15 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                         {
                             return EXIT_INVALID_ARGS;
                         }
-                        summary
-                            .push(serde_json::json!({"contract_id":id,"error":error.to_string()}));
+                        if summary_only && format == "json" {
+                            println!(
+                                "{}",
+                                serde_json::json!({"contract_id": id, "error": error.to_string()})
+                            );
+                        } else {
+                            summary
+                                .push(serde_json::json!({"contract_id":id,"error":error.to_string()}));
+                        }
                     }
                 }
             }
@@ -564,7 +576,7 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 eprintln!("Warning: could not persist watch state: {error}");
             }
         }
-        if args.config.is_some() && format == "json" {
+        if !summary_only && args.config.is_some() && format == "json" {
             println!("{}", serde_json::json!({"contracts":summary}));
         }
         failures = if succeeded { 0 } else { failures + 1 };
@@ -582,6 +594,83 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
             };
         }
         tokio::time::sleep(Duration::from_secs(args.interval)).await;
+    }
+}
+
+/// Returns per-entry transitions since the previous poll and updates the
+/// tracked risk levels for the next poll.
+fn detect_transitions(
+    report: &TTLReport,
+    keys: &[String],
+    previous: &mut HashMap<String, RiskLevel>,
+) -> Vec<(String, RiskLevel, RiskLevel)> {
+    let mut transitions = Vec::new();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        let id = dedup_key(&report.network, &report.contract_id, key);
+        if let Some(&previous_level) = previous.get(&id) {
+            if previous_level != entry.status {
+                transitions.push((entry.key_identifier.clone(), previous_level, entry.status));
+            }
+        }
+        previous.insert(id, entry.status);
+    }
+    transitions
+}
+
+/// Prints compact one-line output for `--summary-only` or global `--quiet`.
+fn emit_summary(
+    report: &TTLReport,
+    transitions: &[(String, RiskLevel, RiskLevel)],
+    format: &str,
+) {
+    let mut counts = [0usize; 4];
+    for entry in &report.entries {
+        let index = match entry.status {
+            RiskLevel::Ok => 0,
+            RiskLevel::Warn => 1,
+            RiskLevel::Critical => 2,
+            RiskLevel::Archived => 3,
+        };
+        counts[index] += 1;
+    }
+    if format == "json" {
+        let transition_json: Vec<_> = transitions
+            .iter()
+            .map(|(key, from, to)| {
+                serde_json::json!({"key": key, "from": from.to_string(), "to": to.to_string()})
+            })
+            .collect();
+        let value = serde_json::json!({
+            "contract_id": report.contract_id,
+            "network": report.network,
+            "overall_status": report.overall_status.to_string(),
+            "latest_ledger": report.latest_ledger,
+            "entries": report.entries.len(),
+            "ok": counts[0],
+            "warn": counts[1],
+            "critical": counts[2],
+            "archived": counts[3],
+            "transitions": transition_json,
+        });
+        println!("{value}");
+    } else {
+        for (key, from, to) in transitions {
+            println!(
+                "TRANSITION {} key={} {} -> {}",
+                report.contract_id, key, from, to
+            );
+        }
+        println!(
+            "SUMMARY {} status={} entries={} ok={} warn={} critical={} archived={} ledger={}",
+            report.contract_id,
+            report.overall_status,
+            report.entries.len(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            report.latest_ledger
+        );
     }
 }
 
