@@ -46,6 +46,9 @@ pub use prune_plan::run_prune_plan;
 pub use restore::run_restore;
 pub use sac::run_sac;
 
+pub mod redact;
+pub use redact::run_redact;
+
 pub use scan::{
     resolve_rpc_url, resolve_threshold_config, run_scan, EXIT_CRITICAL_OR_ARCHIVED,
     EXIT_INVALID_ARGS, EXIT_OK, EXIT_RPC_FAILURE, EXIT_WARN,

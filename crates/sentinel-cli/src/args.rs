@@ -101,6 +101,55 @@ pub enum Commands {
 
     /// Discover a contract's dependency graph from ContractInstance storage references
     Deps(DepsArgs),
+
+    /// Remove sensitive storage keys and payloads from saved scan reports
+    Redact(RedactArgs),
+}
+
+/// Command-line arguments for `sentinel redact`.
+#[derive(Args, Clone)]
+pub struct RedactArgs {
+    /// Single scan report JSON file to redact
+    #[arg(
+        long,
+        value_name = "SCAN_REPORT.json",
+        conflicts_with = "input_dir",
+        required_unless_present = "input_dir"
+    )]
+    pub input: Option<std::path::PathBuf>,
+    /// Directory of top-level .json scan reports to redact
+    #[arg(
+        long = "input-dir",
+        value_name = "DIR",
+        conflicts_with = "input",
+        required_unless_present = "input"
+    )]
+    pub input_dir: Option<std::path::PathBuf>,
+    /// Output file for single-file redaction
+    #[arg(long, value_name = "REDACTED.json", conflicts_with = "output_dir")]
+    pub output: Option<std::path::PathBuf>,
+    /// Output directory for redacted files with matching filenames
+    #[arg(long = "output-dir", value_name = "DIR", conflicts_with = "output")]
+    pub output_dir: Option<std::path::PathBuf>,
+    /// Overwrite files in --input-dir (required when --output-dir equals --input-dir)
+    #[arg(long = "in-place", requires = "input_dir")]
+    pub in_place: bool,
+    /// Secret key for stable HMAC pseudonyms across reports
+    #[arg(long, hide_env_values = true, env = "SENTINEL_REDACT_SALT")]
+    pub salt: Option<String>,
+}
+
+impl std::fmt::Debug for RedactArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactArgs")
+            .field("input", &self.input)
+            .field("input_dir", &self.input_dir)
+            .field("output", &self.output)
+            .field("output_dir", &self.output_dir)
+            .field("in_place", &self.in_place)
+            .field("salt", &self.salt.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 /// Command-line arguments for `sentinel deps`.
