@@ -1,5 +1,5 @@
 //! Pure data-entry rent comparisons using the protocol's byte-ledger formula.
-//! Reference: https://github.com/stellar/rs-soroban-env/blob/main/soroban-env-host/src/fees.rs
+//! Reference: <https://github.com/stellar/rs-soroban-env/blob/main/soroban-env-host/src/fees.rs>
 //! Caller supplies network rates and fee-billed entry sizes. Inclusion, resource,
 //! restoration, and TTL-write fees require transaction-specific estimates.
 

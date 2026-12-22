@@ -667,3 +667,74 @@ fn test_cli_scan_snapshot_conflicts_with_rpc_flags() {
         .code(10)
         .stderr(predicate::str::contains("cannot be combined with RPC"));
 }
+
+#[test]
+fn test_cli_scan_invalid_rate_limit_args_return_exit_code_10() {
+    let contract_strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["scan", contract_strkey, "--rate-limit-rps", "0"])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("Invalid requests_per_second"));
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args(["scan", contract_strkey, "--rate-limit-burst", "0"])
+        .assert()
+        .code(10)
+        .stderr(predicate::str::contains("Invalid burst_size"));
+}
+
+#[tokio::test]
+async fn test_cli_scan_with_rate_limit_succeeds() {
+    let mock_server = MockServer::start().await;
+    let contract_id = [11u8; 32];
+    let contract_strkey = stellar_strkey::Contract(contract_id).to_string();
+    let instance_key = derive_contract_instance_key(&contract_id).unwrap();
+    let instance_xdr = make_instance_xdr(contract_id);
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(move |req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            match body["method"].as_str().unwrap() {
+                "getLatestLedger" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": { "sequence": 5_400_000, "protocolVersion": 22 }
+                })),
+                "getLedgerEntries" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "result": {
+                        "latestLedger": 5_400_000,
+                        "entries": [{
+                            "key": instance_key,
+                            "xdr": instance_xdr,
+                            "liveUntilLedgerSeq": 5_600_000,
+                            "lastModifiedLedgerSeq": 5_390_000
+                        }]
+                    }
+                })),
+                other => panic!("Unexpected method: {}", other),
+            }
+        })
+        .mount(&mock_server)
+        .await;
+
+    Command::cargo_bin("sentinel")
+        .unwrap()
+        .args([
+            "scan",
+            &contract_strkey,
+            "--rpc-url",
+            &mock_server.uri(),
+            "--rate-limit-rps",
+            "50",
+            "--rate-limit-burst",
+            "5",
+        ])
+        .assert()
+        .code(0);
+}

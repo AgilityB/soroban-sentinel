@@ -56,6 +56,7 @@ fn sample_report(network: &str, status: RiskLevel, live_until: u32) -> TTLReport
         contract_code_hash: None,
         contract_bytecode_size: None,
         contract_upgrade: None,
+        warnings: Vec::new(),
     }
 }
 

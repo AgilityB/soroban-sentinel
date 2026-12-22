@@ -9,6 +9,10 @@ on:
       - ".github/workflows/fuzz.yml"
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -31,14 +35,24 @@ jobs:
         with:
           workspaces: "fuzz -> fuzz/target"
 
+      - name: Cache cargo-fuzz binary
+        id: cache-cargo-fuzz
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-fuzz
+          key: ${{ runner.os }}-cargo-fuzz
+
       - name: Install cargo-fuzz
+        if: steps.cache-cargo-fuzz.outputs.cache-hit != 'true'
         run: cargo install cargo-fuzz --locked
 
       - name: Build all fuzz targets
         run: cargo +nightly fuzz build
 
-      - name: Run each fuzz target for 60 seconds
+      - name: Run fuzz smoke tests
         shell: bash
+        env:
+          FUZZ_TIME: ${{ github.event_name == 'pull_request' && '15' || '60' }}
         run: |
           set -euo pipefail
           mkdir -p fuzz-artifacts
@@ -47,10 +61,11 @@ jobs:
             derive_persistent_xdr_key \
             compute_byte_size \
             get_ledger_entries_response \
-            get_latest_ledger_response; do
+            get_latest_ledger_response \
+            key_expr_parse; do
             echo "::group::cargo +nightly fuzz run ${target}"
             cargo +nightly fuzz run "${target}" -- \
-              -max_total_time=60 -max_len=10485760 -rss_limit_mb=2048 || {
+              -max_total_time="$FUZZ_TIME" -max_len=10485760 -rss_limit_mb=2048 || {
                 echo "${target} failed" | tee "fuzz-artifacts/${target}-failure.txt"
                 exit 1
               }

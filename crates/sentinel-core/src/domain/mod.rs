@@ -8,6 +8,7 @@ pub mod burn_rate;
 pub(crate) mod cache;
 pub mod cold_storage;
 pub mod compare;
+pub mod consensus_velocity;
 pub mod debt;
 pub mod durability_migration;
 pub mod entry;
@@ -16,6 +17,7 @@ pub mod fee_bump;
 pub mod footprint;
 pub mod footprint_fees;
 pub mod histogram;
+pub mod hysteresis;
 pub mod init_footprint;
 pub mod key_pattern;
 pub mod multisig;
@@ -55,6 +57,9 @@ pub use cache::{footprint_cache_key, SimulationCache, SimulationCacheEntry, Simu
 pub use compare::{
     compare_reports, BaselineDiff, BaselineDiffSummary, BaselineEntrySnapshot, BaselineSnapshot,
     ChangeCategory, EntryDiff, MAX_BASELINE_FILE_BYTES,
+};
+pub use consensus_velocity::{
+    ConsensusRoundSample, ConsensusVelocityEstimator, EstimationError, FALLBACK_VELOCITY_SECONDS,
 };
 pub use debt::{RentDebt, RentDebtCalculator};
 pub use entry::{Durability, EntryType, InstanceStorageBreakdown, SacAssetInfo, StorageEntry};
@@ -132,8 +137,10 @@ pub use durability_migration::{
 };
 pub use grace_period::{calculate_grace_window, GracePeriodStatus, NetworkConfig};
 pub use histogram::{ExpirationBucket, ExpirationHistogram, HistogramBucket};
+pub use hysteresis::{HysteresisFilter, HysteresisSnapshot, HYSTERESIS_STATE_VERSION};
 pub use init_footprint::{predict_initial_footprint, InitialFootprintEstimate};
 pub use multisig::{
     required_cosigners, verify_bumper_authority, AccountSignerConfig, AccountThresholds,
     MultisigError, MultisigVerificationResult, SignerEntry,
 };
+pub mod events;

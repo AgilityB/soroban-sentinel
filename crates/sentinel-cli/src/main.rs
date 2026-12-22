@@ -70,6 +70,7 @@ async fn main() {
     };
 
     let telemetry = telemetry::init(&TelemetryConfig::resolve(cli.otlp_endpoint.as_deref()));
+    let quiet = cli.quiet;
 
     let exit_code = match cli.command {
         Commands::ExportOpenapi(args) => commands::run_export_openapi(args),
@@ -86,7 +87,7 @@ async fn main() {
         Commands::Network(args) => commands::run_network(args).await,
         Commands::Restore(args) => commands::run_restore(args).await,
         Commands::InstallService(args) => commands::run_install_service(args),
-        Commands::Init(args) => commands::run_init(args),
+        Commands::Init(args) => commands::run_init(args).await,
         Commands::GenerateDocker(args) => commands::run_generate_docker(args),
         Commands::KeyEncode(args) => commands::run_key_encode(args),
         Commands::KeyDecode(args) => commands::run_key_decode(args),
@@ -94,11 +95,20 @@ async fn main() {
         Commands::DiffNetworks(args) => commands::run_diff_networks(args).await,
         Commands::KeyDiff(args) => commands::run_key_diff(args),
         Commands::Doctor(args) => commands::doctor::run_doctor(args).await,
+        Commands::DryRun(args) => commands::run_dry_run(args).await,
         Commands::TraceRoute(args) => commands::trace_route::run_trace_route(args).await,
-        Commands::Watch(args) => commands::watch::run_watch(*args).await,
+        Commands::Events(args) => commands::events::run_events(args).await,
+        Commands::Watch(args) => {
+            let mut args = *args;
+            args.quiet |= quiet;
+            commands::watch::run_watch(args).await
+        }
         Commands::Forecast(args) => commands::run_forecast(args).await,
         Commands::EstimateGas(args) => commands::run_estimate_gas(args).await,
         Commands::Trend(args) => commands::run_trend(args),
+        Commands::Sac(args) => commands::run_sac(args).await,
+        Commands::Deps(args) => commands::run_deps(args).await,
+        Commands::Redact(args) => commands::run_redact(args),
     };
 
     // Flush buffered spans/metrics before exiting, since `process::exit`

@@ -9,12 +9,18 @@ use std::path::Path;
 use std::time::Duration;
 
 use sentinel_core::adapters::{validate_rpc_url, SorobanRpcClient};
+use sentinel_core::domain::burn_rate::LedgerCloseSample;
 use sentinel_core::domain::compare::{compare_reports, BaselineSnapshot, MAX_BASELINE_FILE_BYTES};
 use sentinel_core::domain::{
     build_recommendation_plan, shell_quote, validate_sample_window, RecommendationAction,
     RiskLevel, ThresholdConfig, DEFAULT_CRITICAL_LEDGERS,
 };
 use sentinel_core::error::SentinelError;
+use sentinel_core::ports::rate_limit::{
+    RateLimitedLedgerReader, RateLimiterConfig, DEFAULT_RATE_LIMIT_BURST_SIZE,
+    DEFAULT_RATE_LIMIT_RPS,
+};
+use sentinel_core::ports::reader::{LatestLedgerInfo, LedgerReader, RawLedgerEntry};
 use sentinel_core::usecases::{fetch_network_limits, ScanContractUseCase, ScanRequest, TTLReport};
 use sentinel_core::{AlertKind, AlertMinLevel, AlertNotifier, WebhookAlertNotifier};
 
@@ -135,10 +141,129 @@ pub fn load_and_validate_baseline(
     Ok(snapshot)
 }
 
+pub(crate) enum CliLedgerReader {
+    Direct(SorobanRpcClient),
+    RateLimited(RateLimitedLedgerReader<SorobanRpcClient>),
+}
+
+impl LedgerReader for CliLedgerReader {
+    fn get_latest_ledger<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<LatestLedgerInfo, SentinelError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            match self {
+                Self::Direct(c) => c.get_latest_ledger().await,
+                Self::RateLimited(c) => c.get_latest_ledger().await,
+            }
+        })
+    }
+
+    fn get_ledger_entries<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        keys: &'life1 [String],
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Vec<RawLedgerEntry>, SentinelError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            match self {
+                Self::Direct(c) => c.get_ledger_entries(keys).await,
+                Self::RateLimited(c) => c.get_ledger_entries(keys).await,
+            }
+        })
+    }
+
+    fn get_ledger_close_velocity<'life0, 'async_trait>(
+        &'life0 self,
+        latest_ledger: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<f64>, SentinelError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            match self {
+                Self::Direct(c) => c.get_ledger_close_velocity(latest_ledger).await,
+                Self::RateLimited(c) => c.get_ledger_close_velocity(latest_ledger).await,
+            }
+        })
+    }
+
+    fn get_ledger_close_samples<'life0, 'async_trait>(
+        &'life0 self,
+        latest_ledger: u32,
+        sample_limit: u32,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<Option<Vec<LedgerCloseSample>>, SentinelError>>
+                + Send
+                + 'async_trait,
+        >,
+    >
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            match self {
+                Self::Direct(c) => {
+                    c.get_ledger_close_samples(latest_ledger, sample_limit)
+                        .await
+                }
+                Self::RateLimited(c) => {
+                    c.get_ledger_close_samples(latest_ledger, sample_limit)
+                        .await
+                }
+            }
+        })
+    }
+}
+
+pub(crate) fn build_rate_limited_reader(
+    client: SorobanRpcClient,
+    rps: Option<f64>,
+    burst: Option<u32>,
+) -> Result<CliLedgerReader, String> {
+    if rps.is_none() && burst.is_none() {
+        return Ok(CliLedgerReader::Direct(client));
+    }
+    let config = RateLimiterConfig::new(
+        rps.unwrap_or(DEFAULT_RATE_LIMIT_RPS),
+        burst.unwrap_or(DEFAULT_RATE_LIMIT_BURST_SIZE),
+    )
+    .map_err(|e| e.to_string())?;
+    let reader = RateLimitedLedgerReader::new(client, config).map_err(|e| e.to_string())?;
+    Ok(CliLedgerReader::RateLimited(reader))
+}
+
 /// Executes the contract scan command and returns the appropriate UNIX exit code.
 pub(super) fn prepare_scan(
     args: &ScanArgs,
-) -> Result<(ScanContractUseCase<SorobanRpcClient>, ScanRequest), String> {
+) -> Result<(ScanContractUseCase<CliLedgerReader>, ScanRequest), String> {
     if args
         .rpc_timeout
         .is_some_and(|timeout| !(1..=120).contains(&timeout))
@@ -174,6 +299,7 @@ pub(super) fn prepare_scan(
         policy.max_retries = retries;
         client = client.with_retry_policy(policy);
     }
+    let reader = build_rate_limited_reader(client, args.rate_limit_rps, args.rate_limit_burst)?;
     let request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(thresholds)
@@ -181,7 +307,7 @@ pub(super) fn prepare_scan(
         .with_persistent_xdr_keys(args.key_xdr.clone())
         .with_persistent_key_exprs(args.key_expr.clone())
         .with_ledger_seconds(args.ledger_seconds);
-    Ok((ScanContractUseCase::new(client), request))
+    Ok((ScanContractUseCase::new(reader), request))
 }
 
 /// Verifies that `--output` points to a writable file location without
@@ -465,9 +591,9 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
     let mut request = ScanRequest::new(&args.contract_id)
         .with_network(&args.network)
         .with_threshold_config(threshold_config)
-        .with_persistent_symbols(args.key)
-        .with_persistent_xdr_keys(args.key_xdr)
-        .with_persistent_key_exprs(args.key_expr)
+        .with_persistent_symbols(std::mem::take(&mut args.options.key))
+        .with_persistent_xdr_keys(std::mem::take(&mut args.options.key_xdr))
+        .with_persistent_key_exprs(std::mem::take(&mut args.options.key_expr))
         .with_sample_window(args.sample_window);
 
     if let Some(ledger_seconds) = args.ledger_seconds {
@@ -516,7 +642,16 @@ pub async fn run_scan(mut args: ScanArgs) -> i32 {
             rpc_client = rpc_client.with_retry_policy(policy);
         }
         let network_reader = rpc_client.clone();
-        match ScanContractUseCase::new(rpc_client).execute(request).await {
+        let reader =
+            match build_rate_limited_reader(rpc_client, args.rate_limit_rps, args.rate_limit_burst)
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("Error: {err}");
+                    return EXIT_INVALID_ARGS;
+                }
+            };
+        match ScanContractUseCase::new(reader).execute(request).await {
             Ok(report) => (report, Some(network_reader), rpc_url),
             Err(err) => {
                 eprintln!("Error: {err}");
@@ -713,6 +848,9 @@ pub fn network_passphrase(network: &str) -> &'static str {
 /// Unknown targets without a close match fall through to the normal
 /// "Invalid contract address" handling.
 fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
+    resolve_alias(&mut args.contract_id)
+}
+pub(super) fn resolve_alias(target_id: &mut String) -> Result<(), i32> {
     use sentinel_core::domain::alias::{AliasError, AliasRegistry};
 
     #[derive(serde::Deserialize)]
@@ -722,7 +860,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
         aliases: std::collections::BTreeMap<String, String>,
     }
 
-    let target = args.contract_id.trim().to_string();
+    let target = target_id.trim().to_string();
     if stellar_strkey::Contract::from_string(&target).is_ok() {
         return Ok(());
     }
@@ -753,7 +891,7 @@ fn apply_alias(args: &mut ScanArgs) -> Result<(), i32> {
 
     match registry.resolve(&target) {
         Ok(contract_id) => {
-            args.contract_id = contract_id;
+            *target_id = contract_id;
             Ok(())
         }
         Err(error @ AliasError::UnknownWithSuggestion { .. }) => {

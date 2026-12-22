@@ -1,6 +1,11 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
-use sentinel_core::{AlertMinLevel, RiskLevel, StorageEntry, TTLReport};
+use sentinel_core::{
+    AlertMinLevel, HysteresisFilter, HysteresisSnapshot, RiskLevel, StorageEntry, TTLReport,
+};
 
 use crate::{
     adapters::{
@@ -15,9 +20,73 @@ use crate::{
         incident::{dedup_key, IncidentDispatcher, Provider},
     },
     args::WatchArgs,
-    commands::{scan::prepare_scan, EXIT_INVALID_ARGS},
+    commands::{scan::prepare_scan, EXIT_INVALID_ARGS, EXIT_OK},
     formatters::{render_json, render_text_with_options},
 };
+
+/// A daily UTC window in minutes after midnight, `start` inclusive and `end` exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MaintenanceWindow {
+    start: u32,
+    end: u32,
+}
+
+impl MaintenanceWindow {
+    fn parse(input: &str) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "invalid --maintenance-window '{input}': \
+                 expected HH:MM-HH:MM (UTC) with different start and end"
+            )
+        };
+        let (start, end) = input.split_once('-').ok_or_else(invalid)?;
+        let start = parse_time(start).ok_or_else(invalid)?;
+        let end = parse_time(end).ok_or_else(invalid)?;
+        if start == end {
+            return Err(invalid());
+        }
+        Ok(Self { start, end })
+    }
+
+    fn contains(self, minute: u32) -> bool {
+        if self.start < self.end {
+            (self.start..self.end).contains(&minute)
+        } else {
+            minute >= self.start || minute < self.end
+        }
+    }
+}
+
+fn parse_time(input: &str) -> Option<u32> {
+    let (hours, minutes) = input.split_once(':')?;
+    let two_digits = |part: &str| part.len() == 2 && part.bytes().all(|byte| byte.is_ascii_digit());
+    if !two_digits(hours) || !two_digits(minutes) {
+        return None;
+    }
+    let (hours, minutes) = (hours.parse::<u32>().ok()?, minutes.parse::<u32>().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+fn utc_minute_of_day() -> u32 {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    ((seconds % 86_400) / 60) as u32
+}
+
+/// The report and its ledger keys with `Warn` entries removed, for alerting.
+fn without_warn(report: &TTLReport, keys: &[String]) -> (TTLReport, Vec<String>) {
+    let mut filtered = report.clone();
+    let mut filtered_keys = Vec::new();
+    filtered.entries.clear();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        if entry.status != RiskLevel::Warn {
+            filtered.entries.push(entry.clone());
+            filtered_keys.push(key.clone());
+        }
+    }
+    (filtered, filtered_keys)
+}
 
 /// Builds a configured [`MattermostAlertDispatcher`] when `--alert-mattermost` is supplied.
 pub fn build_mattermost_dispatcher(
@@ -128,6 +197,63 @@ pub async fn dispatch_telegram_report(
     }
 }
 
+/// Load persisted hysteresis state. A missing file means fresh state; a
+/// corrupted or unsupported-version file warns and also starts fresh.
+pub fn load_hysteresis_state(path: &std::path::Path) -> HysteresisFilter {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return HysteresisFilter::new()
+        }
+        Err(error) => {
+            eprintln!(
+                "Warning: could not read watch state file {}: {error}; starting fresh",
+                path.display()
+            );
+            return HysteresisFilter::new();
+        }
+    };
+    match serde_json::from_str::<HysteresisSnapshot>(&contents)
+        .map_err(|e| e.to_string())
+        .and_then(HysteresisFilter::from_snapshot)
+    {
+        Ok(filter) => filter,
+        Err(error) => {
+            eprintln!(
+                "Warning: corrupted watch state file {}: {error}; starting fresh",
+                path.display()
+            );
+            HysteresisFilter::new()
+        }
+    }
+}
+
+/// Persist hysteresis state atomically: write a temp file in the same
+/// directory, then rename over the target.
+pub fn save_hysteresis_state(
+    path: &std::path::Path,
+    filter: &HysteresisFilter,
+) -> std::io::Result<()> {
+    let snapshot = filter.snapshot();
+    let json = serde_json::to_string_pretty(&snapshot)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty());
+    let tmp = match dir {
+        Some(dir) => dir.join(format!(
+            ".{}.tmp-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        )),
+        None => std::path::PathBuf::from(format!(
+            ".{}.tmp-{}",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            std::process::id()
+        )),
+    };
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
 pub async fn run_watch(args: WatchArgs) -> i32 {
     if args.scan.baseline.is_some() || args.scan.fail_on_regression {
         eprintln!("Error: baseline comparison is available with sentinel scan");
@@ -138,14 +264,64 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
         eprintln!("Error: --format must be text or json");
         return EXIT_INVALID_ARGS;
     }
-    if let Err(error) = sentinel_core::parse_contract_id(&args.scan.contract_id) {
-        eprintln!("Error: {error}");
-        return EXIT_INVALID_ARGS;
-    }
-    let (usecase, request) = match prepare_scan(&args.scan) {
-        Ok(value) => value,
+    let window = match args
+        .maintenance_window
+        .as_deref()
+        .map(MaintenanceWindow::parse)
+        .transpose()
+    {
+        Ok(window) => window,
         Err(error) => {
             eprintln!("Error: {error}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let plan = if let Some(path) = &args.config {
+        crate::config::load_manifest(path, args.scan.rpc_url.as_deref()).and_then(|fleet| {
+            let reader = crate::commands::scan::build_rate_limited_reader(
+                sentinel_core::adapters::SorobanRpcClient::new(fleet.rpc_url),
+                args.scan.rate_limit_rps.or(fleet.rate_limit_rps),
+                args.scan.rate_limit_burst.or(fleet.rate_limit_burst),
+            )?;
+            Ok((
+                sentinel_core::usecases::ScanContractUseCase::new(reader),
+                fleet
+                    .contracts
+                    .into_iter()
+                    .map(|contract| contract.request)
+                    .collect::<Vec<_>>(),
+            ))
+        })
+    } else {
+        let contract_id = args.contract_id.clone().unwrap_or_default();
+        sentinel_core::parse_contract_id(&contract_id)
+            .map_err(|e| e.to_string())
+            .and_then(|_| {
+                prepare_scan(&crate::args::ScanArgs {
+                    contract_id,
+                    options: args.scan.clone(),
+                })
+            })
+            .map(|(scan, request)| (scan, vec![request]))
+    };
+    let (scan, requests) = match plan {
+        Ok(plan) => plan,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return EXIT_INVALID_ARGS;
+        }
+    };
+    let scan = std::sync::Arc::new(scan);
+    let webhook = match args
+        .scan
+        .alert_webhook
+        .as_deref()
+        .map(sentinel_core::WebhookAlertNotifier::new)
+        .transpose()
+    {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {e}");
             return EXIT_INVALID_ARGS;
         }
     };
@@ -225,58 +401,327 @@ pub async fn run_watch(args: WatchArgs) -> i32 {
                 return EXIT_INVALID_ARGS;
             }
         };
-    let mut telegram_reported: HashMap<String, RiskLevel> = HashMap::new();
+    let mut hysteresis = match &args.state_file {
+        Some(path) => load_hysteresis_state(path),
+        None => HysteresisFilter::new(),
+    };
+    let mut telegram_reported: HashMap<String, RiskLevel> = hysteresis
+        .reported
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let mut webhook_seen = telegram_reported.clone();
+    let mut mattermost_seen = telegram_reported.clone();
 
+    let summary_only = args.summary_only || args.quiet;
+    let mut previous_levels: HashMap<String, RiskLevel> = HashMap::new();
+    let mut iterations = 0;
+    let mut failures = 0;
     loop {
-        match usecase.execute_with_keys(request.clone()).await {
-            Ok((report, keys)) => {
-                let output = if format == "json" {
-                    render_json(&report)
+        iterations += 1;
+        let mut succeeded = false;
+        let mut summary = Vec::new();
+        let in_window = window.is_some_and(|window| window.contains(utc_minute_of_day()));
+        let suppress_warn = in_window && args.suppress_warn_in_window;
+        if window.is_some() {
+            // stderr keeps JSON output on stdout parseable.
+            eprintln!(
+                "Maintenance window: {}{}",
+                if in_window { "active" } else { "inactive" },
+                if suppress_warn {
+                    " (Warn alerts suppressed)"
                 } else {
-                    Ok(render_text_with_options(&report, args.scan.no_color))
+                    ""
+                }
+            );
+        }
+        if let Some(dd) = datadog.as_mut() {
+            dd.set_suppress_warn(suppress_warn);
+        }
+        for batch in requests.chunks(8) {
+            let mut tasks = tokio::task::JoinSet::new();
+            for request in batch.iter().cloned() {
+                let scan = scan.clone();
+                tasks.spawn(async move {
+                    let id = request.contract_id_strkey.clone();
+                    (id, scan.execute_with_keys(request).await)
+                });
+            }
+            while let Some(result) = tasks.join_next().await {
+                let (id, result) = match result {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("Watch task failed: {e}");
+                        continue;
+                    }
                 };
-                match output {
-                    Ok(output) => println!("{output}"),
-                    Err(error) => eprintln!("Watch report failed: {error}"),
-                }
-                for dispatcher in &mut dispatchers {
-                    if let Err(error) = dispatcher.observe(&report, &keys).await {
-                        eprintln!("Watch notification failed: {error}");
-                    }
-                }
-                if let Some(dd) = datadog.as_mut() {
-                    if let Err(error) = dd.observe(&report).await {
-                        eprintln!("Datadog notification failed: {error}");
-                    }
-                }
-                if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
-                    if let Err(error) = dispatcher.dispatch(&report).await {
-                        eprintln!("Watch Mattermost notification failed: {error}");
-                    }
-                }
-                if let Some(dispatcher) = &telegram_dispatcher {
-                    if let Err(error) =
-                        dispatch_telegram_report(dispatcher, &report, &keys, &mut telegram_reported)
+                match result {
+                    Ok((report, keys)) => {
+                        succeeded = true;
+                        if summary_only {
+                            let transitions =
+                                detect_transitions(&report, &keys, &mut previous_levels);
+                            emit_summary(&report, &transitions, &format);
+                        } else if args.config.is_some() && format == "json" {
+                            summary.push(serde_json::json!(report));
+                        } else {
+                            let output = if format == "json" {
+                                render_json(&report)
+                            } else {
+                                Ok(render_text_with_options(&report, args.scan.no_color))
+                            };
+                            match output {
+                                Ok(output) => println!("{output}"),
+                                Err(error) => eprintln!("Watch report failed: {error}"),
+                            }
+                        }
+                        let (alert_report, alert_keys) = if suppress_warn {
+                            without_warn(&report, &keys)
+                        } else {
+                            (report.clone(), keys.clone())
+                        };
+                        if let Some(notifier) = &webhook {
+                            use sentinel_core::{AlertKind, AlertNotifier};
+                            let kind = if args.scan.alert_kind == "discord" {
+                                AlertKind::Discord
+                            } else {
+                                AlertKind::Slack
+                            };
+                            let min = if args.scan.alert_min_level == "critical" {
+                                AlertMinLevel::Critical
+                            } else {
+                                AlertMinLevel::Warn
+                            };
+                            let (changes, pending) =
+                                changed_entries(&alert_report, &alert_keys, &mut webhook_seen);
+                            if !changes.entries.is_empty() {
+                                if notifier.notify(&changes, kind, min).await.is_ok() {
+                                    webhook_seen.extend(pending)
+                                } else {
+                                    eprintln!("Watch webhook notification failed")
+                                }
+                            }
+                        }
+                        for dispatcher in &mut dispatchers {
+                            if let Err(error) = dispatcher.observe(&alert_report, &alert_keys).await
+                            {
+                                eprintln!("Watch notification failed: {error}");
+                            }
+                        }
+                        if let Some(dd) = datadog.as_mut() {
+                            if let Err(error) = dd.observe(&report).await {
+                                eprintln!("Datadog notification failed: {error}");
+                            }
+                        }
+                        if let Some(dispatcher) = mattermost_dispatcher.as_ref() {
+                            let (changes, pending) =
+                                changed_entries(&alert_report, &alert_keys, &mut mattermost_seen);
+                            if !changes.entries.is_empty() {
+                                match dispatcher.dispatch(&changes).await {
+                                    Ok(_) => mattermost_seen.extend(pending),
+                                    Err(error) => {
+                                        eprintln!("Watch Mattermost notification failed: {error}");
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(dispatcher) = &telegram_dispatcher {
+                            if let Err(error) = dispatch_telegram_report(
+                                dispatcher,
+                                &alert_report,
+                                &alert_keys,
+                                &mut telegram_reported,
+                            )
                             .await
-                    {
-                        eprintln!("Watch Telegram notification failed: {error}");
+                            {
+                                eprintln!("Watch Telegram notification failed: {error}");
+                            }
+                        }
+                        if let Some(teams) = teams.as_mut() {
+                            if let Err(error) = teams.observe(&alert_report).await {
+                                eprintln!("Teams notification failed: {error}");
+                            }
+                        }
+                        if args.state_file.is_some() {
+                            for (entry, key) in alert_report.entries.iter().zip(&alert_keys) {
+                                hysteresis.observe(
+                                    &dedup_key(&report.network, &report.contract_id, key),
+                                    entry.status,
+                                );
+                            }
+                        }
                     }
-                }
-                if let Some(teams) = teams.as_mut() {
-                    if let Err(error) = teams.observe(&report).await {
-                        eprintln!("Teams notification failed: {error}");
+                    Err(error) => {
+                        eprintln!("Watch scan failed for {id}: {error}");
+                        if args.config.is_none()
+                            && matches!(
+                                error,
+                                sentinel_core::SentinelError::InvalidXdrKey(_)
+                                    | sentinel_core::SentinelError::InvalidContractAddress(_)
+                            )
+                        {
+                            return EXIT_INVALID_ARGS;
+                        }
+                        if summary_only && format == "json" {
+                            println!(
+                                "{}",
+                                serde_json::json!({"contract_id": id, "error": error.to_string()})
+                            );
+                        } else {
+                            summary.push(
+                                serde_json::json!({"contract_id":id,"error":error.to_string()}),
+                            );
+                        }
                     }
                 }
             }
-            Err(
-                error @ (sentinel_core::SentinelError::InvalidXdrKey(_)
-                | sentinel_core::SentinelError::InvalidContractAddress(_)),
-            ) => {
-                eprintln!("Error: {error}");
-                return EXIT_INVALID_ARGS;
+        }
+        if let Some(path) = &args.state_file {
+            if let Err(error) = save_hysteresis_state(path, &hysteresis) {
+                eprintln!("Warning: could not persist watch state: {error}");
             }
-            Err(error) => eprintln!("Watch scan failed: {error}"),
+        }
+        if !summary_only && args.config.is_some() && format == "json" {
+            println!("{}", serde_json::json!({"contracts":summary}));
+        }
+        failures = if succeeded { 0 } else { failures + 1 };
+        if args
+            .max_consecutive_failures
+            .is_some_and(|max| failures >= max)
+        {
+            return super::EXIT_RPC_FAILURE;
+        }
+        if args.max_iterations == Some(iterations) {
+            return if succeeded {
+                EXIT_OK
+            } else {
+                super::EXIT_RPC_FAILURE
+            };
         }
         tokio::time::sleep(Duration::from_secs(args.interval)).await;
+    }
+}
+
+/// Returns per-entry transitions since the previous poll and updates the
+/// tracked risk levels for the next poll.
+fn detect_transitions(
+    report: &TTLReport,
+    keys: &[String],
+    previous: &mut HashMap<String, RiskLevel>,
+) -> Vec<(String, RiskLevel, RiskLevel)> {
+    let mut transitions = Vec::new();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        let id = dedup_key(&report.network, &report.contract_id, key);
+        if let Some(&previous_level) = previous.get(&id) {
+            if previous_level != entry.status {
+                transitions.push((entry.key_identifier.clone(), previous_level, entry.status));
+            }
+        }
+        previous.insert(id, entry.status);
+    }
+    transitions
+}
+
+/// Prints compact one-line output for `--summary-only` or global `--quiet`.
+fn emit_summary(report: &TTLReport, transitions: &[(String, RiskLevel, RiskLevel)], format: &str) {
+    let mut counts = [0usize; 4];
+    for entry in &report.entries {
+        let index = match entry.status {
+            RiskLevel::Ok => 0,
+            RiskLevel::Warn => 1,
+            RiskLevel::Critical => 2,
+            RiskLevel::Archived => 3,
+        };
+        counts[index] += 1;
+    }
+    if format == "json" {
+        let transition_json: Vec<_> = transitions
+            .iter()
+            .map(|(key, from, to)| {
+                serde_json::json!({"key": key, "from": from.to_string(), "to": to.to_string()})
+            })
+            .collect();
+        let value = serde_json::json!({
+            "contract_id": report.contract_id,
+            "network": report.network,
+            "overall_status": report.overall_status.to_string(),
+            "latest_ledger": report.latest_ledger,
+            "entries": report.entries.len(),
+            "ok": counts[0],
+            "warn": counts[1],
+            "critical": counts[2],
+            "archived": counts[3],
+            "transitions": transition_json,
+        });
+        println!("{value}");
+    } else {
+        for (key, from, to) in transitions {
+            println!(
+                "TRANSITION {} key={} {} -> {}",
+                report.contract_id, key, from, to
+            );
+        }
+        println!(
+            "SUMMARY {} status={} entries={} ok={} warn={} critical={} archived={} ledger={}",
+            report.contract_id,
+            report.overall_status,
+            report.entries.len(),
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            report.latest_ledger
+        );
+    }
+}
+
+fn changed_entries(
+    report: &TTLReport,
+    keys: &[String],
+    seen: &mut HashMap<String, RiskLevel>,
+) -> (TTLReport, HashMap<String, RiskLevel>) {
+    let mut changes = report.clone();
+    let mut pending = HashMap::new();
+    changes.entries.clear();
+    for (entry, key) in report.entries.iter().zip(keys) {
+        let id = dedup_key(&report.network, &report.contract_id, key);
+        if entry.status == RiskLevel::Ok {
+            seen.remove(&id);
+        } else if seen.get(&id) != Some(&entry.status) {
+            changes.entries.push(entry.clone());
+            pending.insert(id, entry.status);
+        }
+    }
+    (changes, pending)
+}
+
+#[cfg(test)]
+mod maintenance_window_tests {
+    use super::{parse_time, MaintenanceWindow};
+
+    #[test]
+    fn parses_and_matches_same_day_and_overnight_windows() {
+        let day = MaintenanceWindow::parse("09:00-10:30").unwrap();
+        assert!(day.contains(540) && day.contains(629));
+        assert!(!day.contains(539) && !day.contains(630));
+
+        let night = MaintenanceWindow::parse("23:00-01:00").unwrap();
+        assert!(night.contains(1_380) && night.contains(0) && night.contains(59));
+        assert!(!night.contains(60) && !night.contains(720));
+    }
+
+    #[test]
+    fn rejects_malformed_ranges() {
+        for input in [
+            "",
+            "09:00",
+            "9:00-10:00",
+            "24:00-01:00",
+            "09:60-10:00",
+            "09:00-09:00",
+        ] {
+            assert!(MaintenanceWindow::parse(input).is_err(), "{input}");
+        }
+        assert_eq!(parse_time("+1:00"), None);
     }
 }

@@ -43,6 +43,12 @@ path = "fuzz_targets/get_latest_ledger_response.rs"
 test = false
 doc = false
 
+[[bin]]
+name = "key_expr_parse"
+path = "fuzz_targets/key_expr_parse.rs"
+test = false
+doc = false
+
 # Keep cargo-fuzz out of the main workspace so `cargo test --workspace`
 # never needs the nightly toolchain.
 [workspace]

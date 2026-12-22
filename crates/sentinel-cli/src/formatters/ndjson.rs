@@ -143,6 +143,7 @@ mod tests {
             contract_code_hash: None,
             contract_bytecode_size: None,
             contract_upgrade: None,
+            warnings: Vec::new(),
         };
 
         let output = render_ndjson(&report).expect("Should serialize cleanly to NDJSON");
@@ -197,6 +198,7 @@ mod tests {
             contract_code_hash: None,
             contract_bytecode_size: None,
             contract_upgrade: None,
+            warnings: Vec::new(),
         };
 
         let output = render_ndjson(&report).expect("Empty report should serialize cleanly");

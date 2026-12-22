@@ -94,6 +94,7 @@ The following table distinguishes between MVP release features and post-MVP road
 | **CLI (MVP)** | Explicit Persistent Key Verification (`--key`, `--key-xdr`) | Protocol 20+ | **Completed (v0.1.0)** | [MVP Scope](docs/MVP_SCOPE.md#1-mvp-feature-set-v010) |
 | **CLI** | Interactive TUI Dashboard (`sentinel scan --tui`) | N/A | **Available (optional `tui` feature)** | Issue #42 |
 | **CLI** | Offline Snapshot Replay (`sentinel scan --snapshot <PATH>`) | N/A | **Available** | Issue #70 |
+| **CLI** | Prune Plan Timeline (`sentinel prune-plan <ID>`) | Protocol 20+ | **Available** | [Usage](#planning-entry-expiration-sentinel-prune-plan) |
 | **CLI** | Markdown Output (`--format markdown`) | N/A | **Planned (Sprint 3)** | [Roadmap](docs/IMPLEMENTATION_ROADMAP.md#phase-3) |
 | **CLI** | Rent Simulation (`sentinel forecast <ID>`) | Protocol 20+ | **Planned (Sprint 3)** | [Roadmap](docs/IMPLEMENTATION_ROADMAP.md#phase-3) |
 | **CLI** | Archived State Restoration (`sentinel restore <ID>`) | CAP-0046 | **Available** | Issue #40 |
@@ -447,6 +448,35 @@ sentinel scan CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
 }
 ```
 
+### Planning Entry Expiration (`sentinel prune-plan`)
+Model what happens if selected storage entries are left to expire. The command
+sorts the marked entries by expiration ledger, projects their expiration dates
+from the measured ledger velocity, and warns when a marked entry is still
+referenced by an active persistent entry.
+
+```bash
+# Mark OLD and CACHE for expiration; LIVE stays active as a reference source
+sentinel prune-plan CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC \
+  --network testnet \
+  --expire-key OLD \
+  --temp-key CACHE \
+  --key LIVE
+```
+
+The text report lists each marked entry with its expiration ledger, estimated
+date, and safety status (`ok`, `warning`, or `expired`), followed by an
+expiration calendar that groups entries into milestones. Use `--format json` for
+the machine-readable report.
+
+- `--key`, `--key-xdr`, `--key-expr`: active persistent entries that stay alive.
+- `--expire-key`, `--expire-key-xdr`, `--expire-key-expr`: persistent entries marked for expiration.
+- `--temp-key`, `--temp-key-expr`: temporary entries marked for expiration. Temporary keys are always explicit because Soroban RPC cannot enumerate them.
+
+Without `--expire-*` or `--temp-*` flags, the plan marks every requested `--key`
+entry. The command exits `0` when the plan is produced, `10` for invalid
+arguments, and `11` for RPC failures. Reference warnings appear in the report
+and do not change the exit code.
+
 ### Standard Process Exit Codes
 `sentinel scan` uses the following exit codes for automation:
 
@@ -526,3 +556,4 @@ Please read our [Contribution Plan](docs/OPEN_SOURCE_CONTRIBUTION_PLAN.md) and r
 ## 8. License
 
 `soroban-sentinel` is licensed under the [MIT License](LICENSE).
+<!-- Temporary placeholder for a future implementation PR. -->

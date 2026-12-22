@@ -17,12 +17,18 @@ pub struct Cli {
     #[arg(long = "otlp-endpoint", global = true, value_name = "URL")]
     pub otlp_endpoint: Option<String>,
 
+    /// Suppress verbose output (currently honored by `watch`)
+    #[arg(long, global = true)]
+    pub quiet: bool,
+
     #[command(subcommand)]
     pub command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Inspect recent contract lifecycle events
+    Events(EventsArgs),
     /// Scan a contract and inspect storage entry TTL status and expiry risk
     Scan(Box<ScanArgs>),
     /// Model the expiration timeline of storage entries that will not be renewed
@@ -35,9 +41,11 @@ pub enum Commands {
     TopConsumers(TopConsumersArgs),
     /// Check Soroban RPC connectivity, network identity, and protocol support
     Doctor(DoctorArgs),
+    /// Validate a contract or fleet manifest and its RPC endpoint without scanning
+    DryRun(DryRunArgs),
     /// Measure the connection and response latency of a Soroban RPC endpoint
     TraceRoute(TraceRouteArgs),
-    /// Monitor one contract and notify configured incident providers
+    /// Monitor a contract or fleet and notify configured incident providers
     Watch(Box<WatchArgs>),
 
     /// Compare the cost of extending contract storage TTL across duration tiers
@@ -94,6 +102,113 @@ pub enum Commands {
 
     /// Analyze historical scan snapshots to project TTL decay and threshold crossings
     Trend(TrendArgs),
+
+    /// Inspect a Stellar Asset Contract's instance metadata, admin, and holder/allowance TTLs
+    Sac(SacArgs),
+
+    /// Discover a contract's dependency graph from ContractInstance storage references
+    Deps(DepsArgs),
+
+    /// Remove sensitive storage keys and payloads from saved scan reports
+    Redact(RedactArgs),
+}
+
+/// Command-line arguments for `sentinel redact`.
+#[derive(Args, Clone)]
+pub struct RedactArgs {
+    /// Single scan report JSON file to redact
+    #[arg(
+        long,
+        value_name = "SCAN_REPORT.json",
+        conflicts_with = "input_dir",
+        required_unless_present = "input_dir"
+    )]
+    pub input: Option<std::path::PathBuf>,
+    /// Directory of top-level .json scan reports to redact
+    #[arg(
+        long = "input-dir",
+        value_name = "DIR",
+        conflicts_with = "input",
+        required_unless_present = "input"
+    )]
+    pub input_dir: Option<std::path::PathBuf>,
+    /// Output file for single-file redaction
+    #[arg(long, value_name = "REDACTED.json", conflicts_with = "output_dir")]
+    pub output: Option<std::path::PathBuf>,
+    /// Output directory for redacted files with matching filenames
+    #[arg(long = "output-dir", value_name = "DIR", conflicts_with = "output")]
+    pub output_dir: Option<std::path::PathBuf>,
+    /// Overwrite files in --input-dir (required when --output-dir equals --input-dir)
+    #[arg(long = "in-place", requires = "input_dir")]
+    pub in_place: bool,
+    /// Secret key for stable HMAC pseudonyms across reports
+    #[arg(long, hide_env_values = true, env = "SENTINEL_REDACT_SALT")]
+    pub salt: Option<String>,
+}
+
+impl std::fmt::Debug for RedactArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactArgs")
+            .field("input", &self.input)
+            .field("input_dir", &self.input_dir)
+            .field("output", &self.output)
+            .field("output_dir", &self.output_dir)
+            .field("in_place", &self.in_place)
+            .field("salt", &self.salt.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+/// Command-line arguments for `sentinel deps`.
+#[derive(Args, Debug, Clone)]
+pub struct DepsArgs {
+    /// Root contract address (C... Strkey format)
+    #[arg(value_name = "CONTRACT_ID")]
+    pub contract_id: String,
+    /// Maximum dependency hops to traverse from the root (1-5)
+    #[arg(long, default_value_t = sentinel_core::usecases::DEFAULT_DEPS_DEPTH, value_name = "N")]
+    pub depth: u32,
+    /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format: text, json, mermaid, or dot
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "mermaid", "dot"])]
+    pub format: String,
+    /// Skip per-node TTL risk classification (and the latest-ledger lookup)
+    #[arg(long = "no-ttl-risk")]
+    pub no_ttl_risk: bool,
+    /// Warning threshold in ledgers used to classify TTL risk
+    #[arg(long, default_value_t = 120960, value_name = "LEDGERS")]
+    pub warning_threshold: u32,
+    /// Critical threshold in ledgers used to classify TTL risk
+    #[arg(long, value_name = "LEDGERS")]
+    pub critical_threshold: Option<u32>,
+}
+
+/// Command-line arguments for `sentinel sac`.
+#[derive(Args, Debug, Clone)]
+pub struct SacArgs {
+    /// Stellar Asset Contract address (C... Strkey format)
+    #[arg(value_name = "CONTRACT_ID")]
+    pub contract_id: String,
+    /// Holder address (G.../C...) whose balance entry TTL to inspect (repeatable)
+    #[arg(long = "holder", value_name = "ADDR")]
+    pub holder: Vec<String>,
+    /// Allowance pair FROM:SPENDER whose allowance entry TTL to inspect (repeatable)
+    #[arg(long = "allowance", value_name = "FROM:SPENDER")]
+    pub allowance: Vec<String>,
+    /// Target Stellar network: "testnet", "mainnet", "futurenet", or "local"
+    #[arg(long, default_value = "testnet", value_name = "NETWORK")]
+    pub network: String,
+    /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Output format: text or json
+    #[arg(long, default_value = "text", value_parser = ["text", "json"])]
+    pub format: String,
 }
 
 /// Command-line arguments for `sentinel generate-docker`.
@@ -111,9 +226,51 @@ pub struct TraceRouteArgs {
     /// Emit timing measurements as JSON
     #[arg(long)]
     pub json: bool,
+    /// Probes to run per endpoint (1-50)
+    #[arg(long, default_value_t = 1, value_name = "N")]
+    pub samples: u32,
+    /// Second RPC endpoint to probe and compare against
+    #[arg(long, value_name = "URL")]
+    pub compare_rpc_url: Option<String>,
+    /// Output format: "text" or "json" (per-sample and percentile objects)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
     /// Disable ANSI color codes in terminal output
     #[arg(long)]
     pub no_color: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct DryRunArgs {
+    /// Contract ID to validate
+    #[arg(
+        value_name = "CONTRACT_ID",
+        required_unless_present = "config",
+        conflicts_with = "config"
+    )]
+    pub contract_id: Option<String>,
+    /// Validate every contract in a sentinel.toml manifest
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    /// Network for a single contract; a manifest sets its own
+    #[arg(
+        long,
+        default_value = "testnet",
+        value_name = "NETWORK",
+        conflicts_with = "config"
+    )]
+    pub network: String,
+    /// Persistent symbol key to validate (repeatable)
+    #[arg(long = "key", value_name = "SYMBOL", conflicts_with = "config")]
+    pub key: Vec<String>,
+    /// Base64 ScVal key to validate (repeatable)
+    #[arg(long = "key-xdr", value_name = "BASE64_XDR", conflicts_with = "config")]
+    pub key_xdr: Vec<String>,
+    /// Output format
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
 }
 
 #[derive(Args, Debug)]
@@ -125,6 +282,12 @@ pub struct DoctorArgs {
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
     pub no_color: bool,
+    /// Output format: "text" (human-readable table) or "json" (structured check results)
+    #[arg(long, default_value = "text", value_parser = ["text", "json"], value_name = "FORMAT")]
+    pub format: String,
+    /// Print actionable remediation suggestions for failed checks
+    #[arg(long = "fix-suggestions")]
+    pub fix_suggestions: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -145,16 +308,31 @@ pub struct EstimateGasArgs {
     pub key_expr: Vec<String>,
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
 }
 
 // Avoid Debug implementations that print provider credentials.
 #[derive(Args)]
 pub struct WatchArgs {
     #[command(flatten)]
-    pub scan: ScanArgs,
+    pub scan: ScanOptions,
+    #[arg(required_unless_present = "config", conflicts_with = "config")]
+    pub contract_id: Option<String>,
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<std::path::PathBuf>,
+    #[arg(long,value_parser=clap::value_parser!(u64).range(1..))]
+    pub max_consecutive_failures: Option<u64>,
     /// Seconds between scans
     #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u64).range(1..))]
     pub interval: u64,
+    /// Daily maintenance window in UTC (start inclusive, end exclusive; may cross midnight)
+    #[arg(long, value_name = "HH:MM-HH:MM")]
+    pub maintenance_window: Option<String>,
+    /// Do not send Warn alerts during the maintenance window
+    #[arg(long, requires = "maintenance_window")]
+    pub suppress_warn_in_window: bool,
     #[arg(long, env = "PAGERDUTY_ROUTING_KEY", hide_env_values = true)]
     pub pagerduty_routing_key: Option<String>,
     #[arg(long, env = "OPSGENIE_API_KEY", hide_env_values = true)]
@@ -196,6 +374,12 @@ pub struct WatchArgs {
     #[arg(long, default_value = "datadoghq.com", value_name = "SITE",
           value_parser = ["datadoghq.com", "datadoghq.eu"])]
     pub datadog_site: String,
+    /// Persist alert/hysteresis state to this file across restarts (atomic writes)
+    #[arg(long = "state-file", value_name = "PATH")]
+    pub state_file: Option<std::path::PathBuf>,
+    /// Stop after this many watch iterations (default: run forever)
+    #[arg(long = "max-iterations", value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_iterations: Option<u64>,
     /// Microsoft Teams incoming webhook URL for Adaptive Card alerts
     #[arg(
         long = "alert-teams",
@@ -204,6 +388,12 @@ pub struct WatchArgs {
         value_name = "WEBHOOK_URL"
     )]
     pub alert_teams: Option<String>,
+    /// Emit only state transitions and compact one-line heartbeat summaries
+    #[arg(long = "summary-only")]
+    pub summary_only: bool,
+    /// Set from the global --quiet flag; behaves like --summary-only
+    #[arg(skip)]
+    pub quiet: bool,
 }
 
 impl std::fmt::Debug for WatchArgs {
@@ -233,6 +423,9 @@ pub struct ForecastArgs {
     pub key_xdr: Vec<String>,
     #[arg(long = "key-expr", value_name = "EXPR")]
     pub key_expr: Vec<String>,
+    /// Estimate ledger close velocity from recent getLedgers samples
+    #[arg(long = "dynamic-velocity")]
+    pub dynamic_velocity: bool,
 }
 
 /// Command-line arguments for `sentinel init`.
@@ -245,6 +438,14 @@ pub struct InitArgs {
     /// Target Stellar network
     #[arg(long, default_value = "testnet", value_name = "NETWORK")]
     pub network: String,
+
+    /// RPC endpoint override
+    #[arg(long, value_name = "URL")]
+    pub rpc_url: Option<String>,
+
+    /// Discover persistent symbol keys from live contract WASM
+    #[arg(long)]
+    pub discover: bool,
 
     /// Contract ID to include (repeatable)
     #[arg(long = "contract", value_name = "ID")]
@@ -395,6 +596,19 @@ pub struct ScanArgs {
     #[arg(value_name = "CONTRACT_ID")]
     pub contract_id: String,
 
+    #[command(flatten)]
+    pub options: ScanOptions,
+}
+
+impl std::ops::Deref for ScanArgs {
+    type Target = ScanOptions;
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ScanOptions {
     /// Custom Soroban RPC endpoint URL (overrides default network endpoint)
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
@@ -485,6 +699,14 @@ pub struct ScanArgs {
     /// Minimum risk level that triggers an alert
     #[arg(long = "alert-min-level", default_value = "warn", value_parser = ["warn", "critical"])]
     pub alert_min_level: String,
+
+    /// Client-side RPC rate limit in requests per second (must be > 0)
+    #[arg(long, value_name = "RPS")]
+    pub rate_limit_rps: Option<f64>,
+
+    /// Client-side RPC token-bucket burst size (must be >= 1)
+    #[arg(long, value_name = "BURST")]
+    pub rate_limit_burst: Option<u32>,
 
     /// Replay an offline .sentinel-snap ledger snapshot instead of querying RPC
     #[arg(long = "snapshot", value_name = "PATH")]
@@ -646,9 +868,15 @@ pub struct BundleArgs {
 /// Command-line arguments for the `sentinel restore` command.
 #[derive(Args, Debug, Clone)]
 pub struct RestoreArgs {
-    /// Target Soroban smart contract address (C... Strkey format)
-    #[arg(value_name = "CONTRACT_ID")]
-    pub contract_id: String,
+    /// Target Soroban smart contract address (C... Strkey format).
+    /// Optional when --from-report is supplied.
+    #[arg(value_name = "CONTRACT_ID", required_unless_present = "from_report")]
+    pub contract_id: Option<String>,
+
+    /// Path to a saved JSON TTL report (scan --format json or check --format json).
+    /// When provided, restores all archived entries from the report.
+    #[arg(long = "from-report", value_name = "PATH")]
+    pub from_report: Option<std::path::PathBuf>,
 
     /// Persistent storage key symbol to restore (can be specified multiple times)
     #[arg(long = "key", value_name = "SYMBOL")]
@@ -681,6 +909,10 @@ pub struct RestoreArgs {
     /// Custom Soroban RPC endpoint URL
     #[arg(long, value_name = "URL", env = "SOROBAN_RPC_URL")]
     pub rpc_url: Option<String>,
+
+    /// Submit signed transaction(s) to the network (requires explicit confirmation)
+    #[arg(long)]
+    pub submit: bool,
 }
 
 /// Command-line arguments for a one-shot manifest check.
@@ -710,6 +942,10 @@ pub struct CheckArgs {
     /// Disable ANSI color codes in text output (also honored via the NO_COLOR environment variable)
     #[arg(long = "no-color")]
     pub no_color: bool,
+
+    /// Aggregate scanned fleet entries into an expiration distribution histogram
+    #[arg(long)]
+    pub histogram: bool,
 }
 
 /// Shared selection for read-only contract entry inspection.
@@ -729,6 +965,10 @@ pub struct StorageScanOptions {
     pub warning_threshold: u32,
     #[arg(long)]
     pub critical_threshold: Option<u32>,
+    #[arg(long, value_name = "RPS")]
+    pub rate_limit_rps: Option<f64>,
+    #[arg(long, value_name = "BURST")]
+    pub rate_limit_burst: Option<u32>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -765,6 +1005,14 @@ pub struct AuditKeysArgs {
     /// Persistent storage key symbols to inspect
     #[arg(long = "key", value_name = "SYMBOL")]
     pub key: Vec<String>,
+
+    /// Include only entries matching a key pattern
+    #[arg(long = "include-pattern", value_name = "PATTERN")]
+    pub include_pattern: Vec<String>,
+
+    /// Exclude entries matching a key pattern (takes precedence over --include-pattern)
+    #[arg(long = "exclude-pattern", value_name = "PATTERN")]
+    pub exclude_pattern: Vec<String>,
 
     /// Persistent storage key encoded as base64 ScVal XDR
     #[arg(long = "key-xdr", value_name = "BASE64_XDR")]
@@ -824,6 +1072,10 @@ pub struct BumpArgs {
     #[arg(long, value_name = "STROOPS")]
     pub max_fee: Option<u64>,
 
+    /// Use this getFeeStats percentile as the inclusion fee
+    #[arg(long, value_name = "PERCENTILE", value_parser = ["p50", "p90", "p99"])]
+    pub fee_percentile: Option<String>,
+
     /// Submit the signed transaction instead of dry-run only.
     #[arg(long)]
     pub submit: bool,
@@ -844,6 +1096,10 @@ pub struct NetworkArgs {
 
     #[arg(long, default_value = "text", value_parser = ["text", "json"])]
     pub format: String,
+
+    /// Estimate ledger close velocity from recent getLedgers samples
+    #[arg(long = "dynamic-velocity")]
+    pub dynamic_velocity: bool,
 }
 
 /// Command-line arguments for `sentinel completions`.
@@ -1035,7 +1291,7 @@ mod tests {
         let defaults = Cli::parse_from(["sentinel", "restore", contract]);
         match defaults.command {
             Commands::Restore(restore) => {
-                assert_eq!(restore.contract_id, contract);
+                assert_eq!(restore.contract_id.as_deref(), Some(contract));
                 assert!(restore.key.is_empty());
                 assert!(restore.key_xdr.is_empty());
                 assert!(restore.key_expr.is_empty());
@@ -1069,6 +1325,7 @@ mod tests {
         ]);
         match custom.command {
             Commands::Restore(restore) => {
+                assert_eq!(restore.contract_id.as_deref(), Some(contract));
                 assert_eq!(restore.key, vec!["ADMIN"]);
                 assert_eq!(restore.key_xdr, vec!["AAAAFA=="]);
                 assert_eq!(restore.key_expr, vec!["sym:Balance"]);
@@ -1189,4 +1446,37 @@ pub struct HealthMatrixArgs {
     pub rent_fee_per_kib: Option<u64>,
     #[arg(long, requires = "rent_fee_per_kib", value_parser = clap::value_parser!(u64).range(1..))]
     pub rent_denominator: Option<u64>,
+    /// Output format.
+    #[arg(long, default_value = "text", value_parser = ["text", "json", "markdown", "csv"])]
+    pub format: String,
+    /// Prior `health-matrix --format json` report to diff scores against.
+    #[arg(long, value_name = "PATH")]
+    pub baseline: Option<std::path::PathBuf>,
+    /// Exit with code 2 when a contract score drops or a contract is
+    /// removed compared to `--baseline` (an RPC failure still exits 11).
+    #[arg(long, requires = "baseline")]
+    pub fail_on_regression: bool,
+    /// Write the report to this file instead of stdout (overwritten).
+    #[arg(long, value_name = "PATH")]
+    pub output: Option<std::path::PathBuf>,
+
+    /// Aggregate scanned fleet entries into an expiration distribution histogram.
+    #[arg(long)]
+    pub histogram: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct EventsArgs {
+    pub contract_id: String,
+    /// First ledger to include (defaults to the latest 100 ledgers)
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..))]
+    pub start_ledger: Option<u32>,
+    #[arg(long,default_value="all",value_parser=["all","ttl-extension","archived","restored"])]
+    pub kind: String,
+    #[arg(long,default_value="text",value_parser=["text","json","ndjson"])]
+    pub format: String,
+    #[arg(long, env = "SOROBAN_RPC_URL")]
+    pub rpc_url: Option<String>,
+    #[arg(long, default_value = "testnet")]
+    pub network: String,
 }
